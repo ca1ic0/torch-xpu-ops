@@ -36,13 +36,13 @@ DISABLE_RETURN_TYPE_WARNING_BEGIN
 
 namespace at::native::xpu {
 
-template <typename scalar_t>
+template <typename scalar_t, typename hist_t>
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY(
     (sycl::ext::oneapi::experimental::nd_range_kernel<1>))
 void histogramdd_kernel(
     const PackedTensorAccessor64<const scalar_t, 2> input,
     const scalar_t* const* bin_edges_list,
-    scalar_t* hist,
+    hist_t* hist,
     const int64_t* hist_strides,
     const PackedTensorAccessor64<const scalar_t, 1> weight,
     bool use_weight,
@@ -137,20 +137,20 @@ void histogramdd_kernel(
 
   if (active && batch_local_id == 0) {
     auto hist_idx = slm[batch_idx];
-    scalar_t value = (scalar_t)1;
+    hist_t value = (hist_t)1;
     if (use_weight) {
       auto weight_data = weight;
-      value = weight_data[ele_idx];
+      value = (hist_t)weight_data[ele_idx];
     }
-    atomicAdd((sycl_global_ptr<scalar_t>)(hist + hist_idx), value);
+    atomicAdd((sycl_global_ptr<hist_t>)(hist + hist_idx), value);
   }
 }
 
-template <typename scalar_t>
+template <typename scalar_t, typename hist_t>
 void histogramdd_template(
     const PackedTensorAccessor64<const scalar_t, 2> input,
     const scalar_t* const* bin_edges_list,
-    scalar_t* hist,
+    hist_t* hist,
     const int64_t* hist_strides,
     const PackedTensorAccessor64<const scalar_t, 1> weight,
     bool use_weight,
@@ -159,7 +159,8 @@ void histogramdd_template(
     const int64_t* num_bin_edges,
     const int64_t total_bin_size) {
   const int64_t max_wg_size =
-      at::xpu::getKernelMaxWorkGroupSize<histogramdd_kernel<scalar_t>>();
+      at::xpu::getKernelMaxWorkGroupSize<
+          histogramdd_kernel<scalar_t, hist_t>>();
   int64_t num_wg = input_size;
   int64_t batch_num = 1;
   int64_t batch_wg_size = max_wg_size;
@@ -174,7 +175,7 @@ void histogramdd_template(
   }
   // SLM size for batch_num int64_t elements
   int slm_sz = batch_num * sizeof(int64_t);
-  sycl_kernel_submit<histogramdd_kernel<scalar_t>>(
+  sycl_kernel_submit<histogramdd_kernel<scalar_t, hist_t>>(
       num_wg * work_group_size,
       work_group_size,
       getCurrentSYCLQueue(),
@@ -195,13 +196,13 @@ void histogramdd_template(
       scan_size);
 }
 
-template <typename scalar_t>
+template <typename scalar_t, typename hist_t>
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY(
     (sycl::ext::oneapi::experimental::nd_range_kernel<1>))
 void histogramdd_linear_kernel(
     const PackedTensorAccessor64<const scalar_t, 2> input,
     const scalar_t* const* bin_edges_list,
-    scalar_t* hist,
+    hist_t* hist,
     const int64_t* hist_strides,
     const PackedTensorAccessor64<const scalar_t, 1> weight,
     bool use_weight,
@@ -234,19 +235,19 @@ void histogramdd_linear_kernel(
     hist_idx += bin_idx * hist_strides[dim];
   }
 
-  scalar_t value = (scalar_t)1;
+  hist_t value = (hist_t)1;
   if (use_weight) {
     auto weight_data = weight;
-    value = weight_data[wi_id];
+    value = (hist_t)weight_data[wi_id];
   }
-  atomicAdd((sycl_global_ptr<scalar_t>)(hist + hist_idx), value);
+  atomicAdd((sycl_global_ptr<hist_t>)(hist + hist_idx), value);
 }
 
-template <typename scalar_t>
+template <typename scalar_t, typename hist_t>
 void histogramdd_linear_template(
     const PackedTensorAccessor64<const scalar_t, 2> input,
     const scalar_t* const* bin_edges_list,
-    scalar_t* hist,
+    hist_t* hist,
     const int64_t* hist_strides,
     const PackedTensorAccessor64<const scalar_t, 1> weight,
     bool use_weight,
@@ -254,9 +255,10 @@ void histogramdd_linear_template(
     int64_t input_dim,
     const int64_t* num_bin_edges) {
   const int64_t work_group_size =
-      at::xpu::getKernelMaxWorkGroupSize<histogramdd_linear_kernel<scalar_t>>();
+      at::xpu::getKernelMaxWorkGroupSize<
+          histogramdd_linear_kernel<scalar_t, hist_t>>();
   const int64_t num_wg = (input_size + work_group_size - 1) / work_group_size;
-  sycl_kernel_submit<histogramdd_linear_kernel<scalar_t>>(
+  sycl_kernel_submit<histogramdd_linear_kernel<scalar_t, hist_t>>(
       num_wg * work_group_size,
       work_group_size,
       getCurrentSYCLQueue(),
@@ -322,7 +324,7 @@ enum BIN_SELECTION_ALGORITHM {
   LINEAR_INTERPOLATION_WITH_LOCAL_SEARCH,
   PARALLEL_SEARCH,
 };
-template <typename input_t, BIN_SELECTION_ALGORITHM algorithm>
+template <typename input_t, typename hist_t, BIN_SELECTION_ALGORITHM algorithm>
 void histogramdd_xpu_contiguous(
     Tensor& hist,
     const TensorList& bin_edges,
@@ -377,11 +379,11 @@ void histogramdd_xpu_contiguous(
       at::tensor(num_bin_edges, hist_strides_xpu.options());
 
   if constexpr (algorithm == PARALLEL_SEARCH) {
-    histogramdd_template<input_t>(
+    histogramdd_template<input_t, hist_t>(
         accessor_in,
         reinterpret_cast<const input_t* const*>(
             bin_edges_contig_ptr_xpu.const_data_ptr()),
-        hist.data_ptr<input_t>(),
+        hist.data_ptr<hist_t>(),
         hist_strides_xpu.const_data_ptr<int64_t>(),
         accessor_wt,
         weight.has_value(),
@@ -392,11 +394,11 @@ void histogramdd_xpu_contiguous(
   } else if (
       algorithm == LINEAR_INTERPOLATION ||
       algorithm == LINEAR_INTERPOLATION_WITH_LOCAL_SEARCH) {
-    histogramdd_linear_template<input_t>(
+    histogramdd_linear_template<input_t, hist_t>(
         accessor_in,
         reinterpret_cast<const input_t* const*>(
             bin_edges_contig_ptr_xpu.const_data_ptr()),
-        hist.data_ptr<input_t>(),
+        hist.data_ptr<hist_t>(),
         hist_strides_xpu.const_data_ptr<int64_t>(),
         accessor_wt,
         weight.has_value(),
@@ -414,7 +416,17 @@ void histogramdd_xpu_kernel_template(
     Tensor& hist,
     const TensorList& bin_edges) {
   globalContext().alertNotDeterministic("histogramdd_xpu_kernel_template");
-  hist.fill_(0);
+  // Accumulate into a float buffer when hist is half/bfloat16: atomicAdd on
+  // a half/bfloat16 buffer saturates every bin at 256 (half: 2048) because
+  // the +1 increment rounds back once the running count's ulp exceeds 1
+  // (issue #6434). The buffer is cast into hist after the optional density
+  // normalization below.
+  Tensor hist_acc = hist;
+  if (hist.scalar_type() == kHalf || hist.scalar_type() == kBFloat16) {
+    hist_acc = at::zeros(hist.sizes(), hist.options().dtype(kFloat));
+  } else {
+    hist_acc.fill_(0);
+  }
 
   const int64_t N = self.size(-1);
   const int64_t M = std::accumulate(
@@ -436,16 +448,21 @@ void histogramdd_xpu_kernel_template(
 
   AT_DISPATCH_FLOATING_TYPES_AND2(
       kBFloat16, kHalf, reshaped_self.scalar_type(), "histogram_xpu", [&]() {
-        histogramdd_xpu_contiguous<scalar_t, bin_algorithm>(
-            hist, bin_edges_contig, reshaped_self, reshaped_weight);
+        if (hist_acc.scalar_type() == kFloat) {
+          histogramdd_xpu_contiguous<scalar_t, float, bin_algorithm>(
+              hist_acc, bin_edges_contig, reshaped_self, reshaped_weight);
+        } else {
+          histogramdd_xpu_contiguous<scalar_t, scalar_t, bin_algorithm>(
+              hist_acc, bin_edges_contig, reshaped_self, reshaped_weight);
+        }
       });
 
   /* Divides each bin's value by the total count/weight in all bins,
    * and by the bin's volume.
    */
   if (density) {
-    const auto hist_sum = hist.sum().item();
-    hist.div_(hist_sum);
+    const auto hist_sum = hist_acc.sum().item();
+    hist_acc.div_(hist_sum);
 
     /* For each dimension, divides each bin's value
      * by the bin's length in that dimension.
@@ -458,8 +475,12 @@ void histogramdd_xpu_kernel_template(
       std::vector<int64_t> shape(N, 1);
       shape[dim] = bin_lengths.numel();
 
-      hist.div_(bin_lengths.reshape(shape));
+      hist_acc.div_(bin_lengths.reshape(shape));
     }
+  }
+
+  if (hist_acc.data_ptr() != hist.data_ptr()) {
+    hist.copy_(hist_acc);
   }
 }
 

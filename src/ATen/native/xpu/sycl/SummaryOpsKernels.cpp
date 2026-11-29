@@ -249,8 +249,28 @@ Tensor _histc_template(
 
   TORCH_CHECK(minvalue < maxvalue, "max must be larger than min");
 
-  tensor_histogram<input_t, input_t, false>(
-      output, self, Tensor(), nbins, minvalue, maxvalue);
+  if constexpr (std::is_same_v<input_t, at::Half> ||
+                std::is_same_v<input_t, at::BFloat16>) {
+    // atomicAdd on a half/bfloat16 output buffer saturates every bin at 256
+    // (half: 2048): once a running count reaches a power of two whose ulp
+    // exceeds 1, the +1 increment rounds back to itself (issue #6434).
+    // Count in float, the device accumulation type of half-precision
+    // dtypes, and cast once at the end so larger bins come out as the
+    // nearest representable output value instead of sticking at the
+    // saturation point.
+    Tensor hist = at::zeros(
+        {nbins},
+        kFloat,
+        std::nullopt /* layout */,
+        DeviceType::XPU,
+        std::nullopt /* pin_memory */);
+    tensor_histogram<float, input_t, false>(
+        hist, self, Tensor(), nbins, minvalue, maxvalue);
+    output.copy_(hist);
+  } else {
+    tensor_histogram<input_t, input_t, false>(
+        output, self, Tensor(), nbins, minvalue, maxvalue);
+  }
   return output;
 }
 
