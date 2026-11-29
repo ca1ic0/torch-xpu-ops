@@ -75,6 +75,23 @@ static inline scalar_t safe_downgrade_to_int_range(scalar_t x) {
 }
 
 template <typename scalar_t>
+static inline scalar_t clip_coordinates(scalar_t in, int64_t clip_limit) {
+  // Match CUDA's ::min/::max (fmin/fmax NaN semantics) and the CPU build,
+  // whose std::min/std::max lower to fmin/fmax: a NaN grid coordinate clips
+  // to 0. The clip_coordinates of the shared ATen/native/GridSampler.h keeps
+  // strict std::min/std::max ternary semantics, which clip NaN to
+  // clip_limit - 1, so eager XPU grid_sample returned the far-corner pixel
+  // where CPU and CUDA return the near-corner border pixel (issue #6430).
+  // `in != in` is a portable NaN test valid inside SYCL kernels.
+  if (in != in) {
+    return static_cast<scalar_t>(0);
+  }
+  return std::min(
+      static_cast<scalar_t>(clip_limit - 1),
+      std::max(in, static_cast<scalar_t>(0)));
+}
+
+template <typename scalar_t>
 static inline scalar_t compute_coordinates(
     scalar_t coord,
     int size,
