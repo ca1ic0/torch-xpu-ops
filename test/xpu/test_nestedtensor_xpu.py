@@ -15,7 +15,6 @@ import torch.nn.functional as F
 from torch.testing._internal.common_cuda import SM70OrLater
 from torch.testing._internal.common_device_type import (
     dtypes,
-    dtypesIfXPU,
     instantiate_device_type_tests,
     onlyOn,
     skipCUDAIf,
@@ -67,19 +66,6 @@ TestNestedTensorSubclass.test_pin_memory = retarget_outermost_onlycuda_to_onlyon
     TestNestedTensorSubclass.test_pin_memory
 )
 
-# ======================================================================
-# dtypesIfXPU decorator additions
-# ======================================================================
-
-TestNestedTensorDeviceType.test_layer_norm = dtypesIfXPU(torch.float, torch.half)(
-    TestNestedTensorDeviceType.test_layer_norm
-)
-TestNestedTensorDeviceType.test_layer_norm_breaking = dtypesIfXPU(
-    torch.float, torch.half
-)(TestNestedTensorDeviceType.test_layer_norm_breaking)
-TestNestedTensorSubclass.test_sdpa = dtypesIfXPU(torch.bfloat16)(
-    TestNestedTensorSubclass.test_sdpa
-)
 
 # ======================================================================
 # XPU skips
