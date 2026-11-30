@@ -222,28 +222,6 @@ struct UnrolledElementwiseKernelForMultiOutputs {
   out_calc_t oc_;
 };
 
-template <int vec_size, typename func_t>
-struct ElementwiseGroupRangeKernel {
-  void operator()(sycl::nd_item<1> item) const {
-    int wg_sz = item.get_local_range(0);
-    int group_work_size = wg_sz * vec_size;
-    int idx = group_work_size * item.get_group(0) + item.get_local_id(0);
-#pragma unroll
-    for (int i = 0; i < vec_size; i++) {
-      if (idx < numel_) {
-        f_(idx);
-        idx += wg_sz;
-      }
-    }
-  };
-
-  ElementwiseGroupRangeKernel(int numel, func_t f) : numel_(numel), f_(f) {}
-
- private:
-  int numel_;
-  func_t f_;
-};
-
 template <typename func_t>
 struct ElementwiseGlobalRangeKernel {
   void operator()(sycl::nd_item<1> item) const {
@@ -287,49 +265,6 @@ struct LegacyKernelScalarFunctor {
   offset_calc_t offset_calc_;
   const func_t f_;
 };
-
-template <
-    typename arg0_t,
-    int ntensors,
-    typename offset_calc_t,
-    typename func_t>
-struct LegacyKernelWithCastScalarFunctor {
-  void operator()(int idx) const {
-    auto offsets = offset_calc_.get(idx);
-    void* out = data_[0] + offsets[0];
-    arg0_t result =
-        invoke(f_, &data_.data[1], &offsets.data[1], &dtypes_.data[1], 1);
-    c10::cast_and_store<arg0_t>(dtypes_[0], out, result);
-  }
-
-  LegacyKernelWithCastScalarFunctor(
-      at::detail::Array<char*, ntensors> data,
-      at::detail::Array<ScalarType, ntensors> dtypes,
-      offset_calc_t offset_calc,
-      const func_t f)
-      : data_(data), dtypes_(dtypes), offset_calc_(offset_calc), f_(f) {}
-
- private:
-  at::detail::Array<char*, ntensors> data_;
-  at::detail::Array<ScalarType, ntensors> dtypes_;
-  offset_calc_t offset_calc_;
-  const func_t f_;
-};
-
-template <int vec_size, typename func_t>
-static void launch_legacy_group_range_kernel(int64_t N, const func_t& f) {
-  TORCH_INTERNAL_ASSERT(N >= 0 && N <= std::numeric_limits<int32_t>::max());
-  if (N == 0) {
-    return;
-  }
-
-  auto ker = ElementwiseGroupRangeKernel<vec_size, func_t>(N, f);
-
-  int64_t wg_sz = at::xpu::getDeviceMaxSubGroupSize() *
-      at::xpu::getDeviceEUCountPerXeCore();
-  int64_t num_wg = ceil_div<int64_t>(N, wg_sz * vec_size);
-  sycl_kernel_submit(wg_sz * num_wg, wg_sz, getCurrentSYCLQueue(), ker);
-}
 
 template <typename func_t>
 static void launch_legacy_global_range_kernel(int64_t N, const func_t& f) {
@@ -632,19 +567,38 @@ void gpu_kernel_impl(TensorIteratorBase& iter, const func_t& f) {
           storer);
     }
   } else {
-    at::detail::Array<ScalarType, ntensors> dtypes;
-    for (int i = 0; i < ntensors; i++) {
-      dtypes[i] = iter.dtype(i);
+    // Route the non-contiguous case through the same unrolled kernel used
+    // for the contiguous one so both layouts execute the same loader/functor
+    // instantiation and produce bit-identical results. A separate kernel
+    // template may inline the functor arithmetic (e.g. the sycl::atan2
+    // sequence) with a different FMA contraction, which made strided
+    // mixed-dtype atan2 differ from the contiguous result by one ulp (#6334).
+    auto input_offset_calculator =
+        make_input_offset_calculator<traits::arity>(iter);
+    auto output_offset_calculator = make_element_offset_calculator<1>(iter);
+    if (use_fp_cast) {
+      auto loader = memory::LoadWithCastFP<traits::arity>(iter);
+      auto storer = memory::StoreWithCastFP<1>();
+      launch_unrolled_kernel(
+          numel,
+          f,
+          data,
+          input_offset_calculator,
+          output_offset_calculator,
+          loader,
+          storer);
+    } else {
+      auto loader = memory::LoadWithCast<traits::arity>(iter);
+      auto storer = memory::StoreWithCast<1>(iter);
+      launch_unrolled_kernel(
+          numel,
+          f,
+          data,
+          input_offset_calculator,
+          output_offset_calculator,
+          loader,
+          storer);
     }
-    auto offset_calc = ::make_offset_calculator<traits::arity + 1>(iter);
-    constexpr int unroll_factor = sizeof(arg0_t) > 4 ? 2 : 4;
-    launch_legacy_group_range_kernel<unroll_factor>(
-        numel,
-        LegacyKernelWithCastScalarFunctor<
-            arg0_t,
-            ntensors,
-            decltype(offset_calc),
-            func_t>(data, dtypes, offset_calc, f));
   }
 }
 
