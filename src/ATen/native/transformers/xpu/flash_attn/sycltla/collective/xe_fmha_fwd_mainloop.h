@@ -337,6 +337,15 @@ struct FMHAFwdMainloop<
         cute::gemm(mma_qk, tSrQ, tSrK, tSrS);
       }
 
+      /* Scale scores before masking: the -INFINITY sentinel written by the
+         remainder/causal masks below must survive the softmax for any scale,
+         including scale == 0 (-inf * 0 = NaN) and scale < 0 (-inf * neg =
+         +inf, which also breaks the row max). */
+      CUTLASS_PRAGMA_UNROLL
+      for (int i = 0; i < tSrS.size(); ++i) {
+        tSrS(i) = params.scale * tSrS(i);
+      }
+
       /* V prefetch for GEMM 2 */
       CUTLASS_PRAGMA_UNROLL
       for (int VV = 0; VV < VTiles; VV++) {
@@ -502,20 +511,20 @@ struct FMHAFwdMainloop<
     /* Compute row-wise maxima for this block */
     auto tS_bmax = reduce<1>(tS, sycl::maximum{});
 
-    /* Update (scaled) maxima */
+    /* Update maxima (S is already scaled by the caller) */
     FragSRow rescale;
     CUTLASS_PRAGMA_UNROLL
     for (int i = 0; i < tS_max.size(); i++) {
-      ElementS new_max = sycl::max(tS_max(i), params.scale * tS_bmax(i));
+      ElementS new_max = sycl::max(tS_max(i), tS_bmax(i));
       rescale(i) = sycl::native::exp2(tS_max(i) - new_max);
       tS_max(i) = new_max;
     }
 
-    /* Scale S and subtract maxima, then exponentiate */
+    /* Subtract maxima, then exponentiate */
     CUTLASS_PRAGMA_UNROLL
     for (int i = 0; i < tS.size(); i++)
       tS(i) = sycl::native::exp2(
-          params.scale * tS(i) -
+          tS(i) -
           broadcast<0>(tS_max, tS, i)); // Local exponentials
 
     /* Rescale existing S sums */

@@ -466,7 +466,12 @@ CUTLASS_DEVICE void scale_apply_exp2(
     const float max_scaled = row_max * std::numbers::log2e_v<float>;
     CUTLASS_PRAGMA_UNROLL
     for (int ni = 0; ni < size<1>(tensor); ++ni) {
-      tensor(mi, ni) = exp2f(tensor(mi, ni) * scale_softmax_log2 - max_scaled);
+      // Masked entries carry the -INFINITY sentinel set by apply_mask.
+      // Scaling them would produce NaN for scale == 0 (-inf * 0) and +inf
+      // for scale < 0 (-inf * neg), so map them straight to probability 0.
+      tensor(mi, ni) = tensor(mi, ni) == -INFINITY
+          ? 0.0f
+          : exp2f(tensor(mi, ni) * scale_softmax_log2 - max_scaled);
     }
   }
 }
