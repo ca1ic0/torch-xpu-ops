@@ -192,8 +192,11 @@ Tensor NestedTensor_to_padded_tensor_xpu(
     int64_t batch_size = nt_sizes.sizes()[0];
     int64_t output_batch_size = new_size[0];
     // TODO: Remove need for cat here
+    // Keep the metadata in int64: the input buffer offsets and the flat
+    // output offsets derived from the sizes exceed INT32_MAX once the
+    // nested/padded tensors grow past 2^31 elements.
     at::Tensor metadata = at::cat({offsets, nt_sizes.reshape(-1)});
-    metadata = metadata.to(at::Device(kXPU), at::kInt);
+    metadata = metadata.to(at::Device(kXPU), at::kLong);
 
     std::vector<Tensor> split =
         at::split_with_sizes(metadata, {offsets.numel(), nt_sizes.numel()}, 0);
