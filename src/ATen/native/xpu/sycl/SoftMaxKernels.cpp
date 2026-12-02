@@ -1578,6 +1578,19 @@ void spatial_softmax_backward_kernel(
   sycl_kernel_submit(global_range, local_range, queue, kfn);
 }
 
+// Derive inner_size from sizes instead of strides, matching CUDA
+// host_softmax/host_softmax_backward: a contiguous view may carry an
+// oversized stride on a size-1 dim (e.g. randn(1, N)[:, k:]), for which
+// inner_size = stride(dim) zeroes outer_size and the kernel launch is
+// skipped entirely.
+static inline int64_t softmax_inner_size(const Tensor& t, int64_t dim) {
+  int64_t inner_size = 1;
+  for (int64_t i = dim + 1; i < t.dim(); ++i) {
+    inner_size *= t.size(i);
+  }
+  return inner_size;
+}
+
 template <
     typename inscalar_t,
     typename outscalar_t,
@@ -1589,7 +1602,7 @@ void spatial_softmax_forward(
     const Tensor& output,
     const Tensor& input,
     int dim) {
-  auto inner_size = input.stride(dim);
+  auto inner_size = softmax_inner_size(input, dim);
   auto dim_size = input.size(dim);
   auto outer_size = input.numel() / (inner_size * dim_size);
 
@@ -1766,7 +1779,7 @@ void spatial_softmax_backward(
     Tensor& output,
     Tensor& gradOutput,
     int dim) {
-  auto inner_size = output.stride(dim);
+  auto inner_size = softmax_inner_size(output, dim);
   auto dim_size = output.size(dim);
   auto outer_size = output.numel() / (dim_size * inner_size);
 
@@ -1920,7 +1933,7 @@ Tensor& masked_softmax_forward(
     Tensor& input,
     int dim,
     const Tensor& mask) {
-  auto inner_size = input.stride(dim);
+  auto inner_size = softmax_inner_size(input, dim);
   auto dim_size = input.size(dim);
   auto outer_size = input.numel() / (inner_size * dim_size);
 
@@ -2042,7 +2055,7 @@ void masked_softmax_backward(
     Tensor& gradOutput,
     Tensor& mask,
     int dim) {
-  auto inner_size = output.stride(dim);
+  auto inner_size = softmax_inner_size(output, dim);
   auto dim_size = output.size(dim);
   auto outer_size = output.numel() / (dim_size * inner_size);
 
