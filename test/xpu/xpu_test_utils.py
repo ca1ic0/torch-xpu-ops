@@ -1042,6 +1042,21 @@ class XPUPatchForImport(XPUImportCtx):
         self.cuda_is_bf16_supported = cuda.is_bf16_supported
         self.cuda_is_tf32_supported = cuda.is_tf32_supported
         self.cuda_get_device_capability = torch.cuda.get_device_capability
+        # cuBLASLt feature LazyVals evaluate torch.cuda.get_device_capability()
+        # behind a TEST_CUDA check. Both are faked below (TEST_CUDA = True and
+        # the capability call redirected to the XPU dict variant), so an
+        # upstream module that reads one at import time dies with
+        # KeyError: 0. XPU has no cuBLASLt: force the flags off instead.
+        self.cublaslt_flags = {
+            flag: getattr(common_cuda, flag)
+            for flag in (
+                "PLATFORM_SUPPORTS_CUBLASLT_MNK4",
+                "PLATFORM_SUPPORTS_CUBLASLT_GROUPED_GEMM",
+                "PLATFORM_SUPPORTS_CUBLASLT_FP8_GROUPED_GEMM",
+                "PLATFORM_SUPPORTS_CUBLASLT_FP32_BLOCK_GROUPED_GEMM",
+            )
+            if hasattr(common_cuda, flag)
+        }
         self.skipXPU = common_device_type.skipXPU
 
     @staticmethod
@@ -1226,6 +1241,8 @@ class XPUPatchForImport(XPUImportCtx):
         cuda.is_bf16_supported = lambda: True
         torch.cuda.is_tf32_supported = is_tf32_supported
         torch.cuda.get_device_capability = torch.xpu.get_device_capability
+        for flag in self.cublaslt_flags:
+            setattr(common_cuda, flag, False)
 
         return self
 
@@ -1240,6 +1257,8 @@ class XPUPatchForImport(XPUImportCtx):
         cuda.is_bf16_supported = self.cuda_is_bf16_supported
         torch.cuda.is_tf32_supported = self.cuda_is_tf32_supported
         torch.cuda.get_device_capability = self.cuda_get_device_capability
+        for flag, original in self.cublaslt_flags.items():
+            setattr(common_cuda, flag, original)
         common_device_type.skipXPU = self.skipXPU
         super().__exit__(exc_type, exc_value, traceback)
 
