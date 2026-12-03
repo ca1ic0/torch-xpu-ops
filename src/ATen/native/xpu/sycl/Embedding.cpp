@@ -129,7 +129,7 @@ void renorm_kernel(
     } else if (norm_type == 2) {
       v += x * x;
     } else {
-      v += std::pow(x, norm_type);
+      v += std::pow(std::abs(x), norm_type);
     }
   }
 
