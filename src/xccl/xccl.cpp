@@ -10,10 +10,35 @@
 
 #include <xccl/xccl.h>
 
+#include <c10/util/Exception.h>
+
 #ifndef _WIN32
 #include <dlfcn.h>
 #include <link.h>
 #endif
+
+namespace {
+
+// oneCCL's C API never throws: on failure it logs and returns a non-success
+// onecclResult_t. Every collective/point-to-point wrapper below must route
+// its result through XCCL_CHECK so a failed call raises a RuntimeError at
+// the collective instead of silently leaving the output buffer untouched
+// (mirrors C10D_NCCL_CHECK in ProcessGroupNCCL.cpp).
+inline void check_oneccl_result(onecclResult_t result, const char* call) {
+  TORCH_CHECK(
+      result == onecclSuccess,
+      "oneCCL error in: ",
+      call,
+      ": ",
+      onecclGetErrorString(result),
+      " (code ",
+      static_cast<int>(result),
+      ")");
+}
+
+} // namespace
+
+#define XCCL_CHECK(cmd) check_oneccl_result((cmd), #cmd)
 
 namespace {
 
@@ -63,11 +88,11 @@ namespace c10d {
 namespace xccl {
 
 void oneccl_group_start() {
-  onecclGroupStart();
+  XCCL_CHECK(onecclGroupStart());
 }
 
 void oneccl_group_end() {
-  onecclGroupEnd();
+  XCCL_CHECK(onecclGroupEnd());
 }
 
 void onecclAllReduce(
@@ -78,14 +103,14 @@ void onecclAllReduce(
     at::xpu::XPUStream& stream) {
   auto xcclDataType = getXcclDataType(input.scalar_type(), true);
   auto xcclReduceOp = getXcclReduceOp(reduceOp, input, xcclDataType, comm);
-  onecclAllReduce(
+  XCCL_CHECK(onecclAllReduce(
       input.data_ptr(),
       output.data_ptr(),
       (size_t)input.numel(),
       xcclDataType,
       xcclReduceOp,
       comm,
-      &stream.queue());
+      &stream.queue()));
 }
 
 void onecclReduce(
@@ -97,7 +122,7 @@ void onecclReduce(
     at::xpu::XPUStream& stream) {
   auto xcclDataType = getXcclDataType(input.scalar_type(), true);
   auto xcclReduceOp = getXcclReduceOp(reduceOp, input, xcclDataType, comm);
-  onecclReduce(
+  XCCL_CHECK(onecclReduce(
       input.data_ptr(),
       output.data_ptr(),
       (size_t)input.numel(),
@@ -105,7 +130,7 @@ void onecclReduce(
       xcclReduceOp,
       root,
       comm,
-      &stream.queue());
+      &stream.queue()));
 }
 
 void onecclBroadcast(
@@ -115,14 +140,14 @@ void onecclBroadcast(
     const int root,
     at::xpu::XPUStream& stream) {
   auto xcclDataType = getXcclDataType(input.scalar_type(), false);
-  onecclBroadcast(
+  XCCL_CHECK(onecclBroadcast(
       input.data_ptr(),
       output.data_ptr(),
       (size_t)input.numel(),
       xcclDataType,
       root,
       comm,
-      &stream.queue());
+      &stream.queue()));
 }
 
 void onecclReduceScatter(
@@ -133,14 +158,14 @@ void onecclReduceScatter(
     at::xpu::XPUStream& stream) {
   auto xcclDataType = getXcclDataType(input.scalar_type(), true);
   auto xcclReduceOp = getXcclReduceOp(reduceOp, input, xcclDataType, comm);
-  onecclReduceScatter(
+  XCCL_CHECK(onecclReduceScatter(
       input.data_ptr(),
       output.data_ptr(),
       (size_t)output.numel(),
       xcclDataType,
       xcclReduceOp,
       comm,
-      &stream.queue());
+      &stream.queue()));
 }
 
 void onecclAllGather(
@@ -149,13 +174,13 @@ void onecclAllGather(
     onecclComm_t& comm,
     at::xpu::XPUStream& stream) {
   auto xcclDataType = getXcclDataType(input.scalar_type(), false);
-  onecclAllGather(
+  XCCL_CHECK(onecclAllGather(
       input.data_ptr(),
       output.data_ptr(),
       (size_t)input.numel(),
       xcclDataType,
       comm,
-      &stream.queue());
+      &stream.queue()));
 }
 
 void onecclSend(
@@ -164,13 +189,13 @@ void onecclSend(
     const int dstRank,
     at::xpu::XPUStream& stream) {
   auto xcclDataType = getXcclDataType(input.scalar_type(), false);
-  onecclSend(
+  XCCL_CHECK(onecclSend(
       input.data_ptr(),
       (size_t)input.numel(),
       xcclDataType,
       dstRank,
       comm,
-      &stream.queue());
+      &stream.queue()));
 }
 
 void onecclRecv(
@@ -179,13 +204,13 @@ void onecclRecv(
     const int srcRank,
     at::xpu::XPUStream& stream) {
   auto xcclDataType = getXcclDataType(output.scalar_type(), false);
-  onecclRecv(
+  XCCL_CHECK(onecclRecv(
       output.data_ptr(),
       (size_t)output.numel(),
       xcclDataType,
       srcRank,
       comm,
-      &stream.queue());
+      &stream.queue()));
 }
 
 void onecclGather(
@@ -197,24 +222,25 @@ void onecclGather(
   size_t count = inputs.numel();
   auto xcclDataType = getXcclDataType(inputs.scalar_type(), false);
   int numranks = 0, cur_rank = 0;
-  onecclCommCount(comm, &numranks);
-  onecclCommUserRank(comm, &cur_rank);
-  onecclGroupStart();
+  XCCL_CHECK(onecclCommCount(comm, &numranks));
+  XCCL_CHECK(onecclCommUserRank(comm, &cur_rank));
+  XCCL_CHECK(onecclGroupStart());
   if (cur_rank == root) {
     for (const auto r : c10::irange(numranks)) {
       if (r != root) {
         auto* recvbuff = reinterpret_cast<char*>(outputs[r].data_ptr());
-        onecclRecv(recvbuff, count, xcclDataType, r, comm, &stream.queue());
+        XCCL_CHECK(
+            onecclRecv(recvbuff, count, xcclDataType, r, comm, &stream.queue()));
       } else {
         // on its own rank, simply copy from the input
         outputs[r].copy_(inputs);
       }
     }
   } else {
-    onecclSend(
-        inputs.data_ptr(), count, xcclDataType, root, comm, &stream.queue());
+    XCCL_CHECK(onecclSend(
+        inputs.data_ptr(), count, xcclDataType, root, comm, &stream.queue()));
   }
-  onecclGroupEnd();
+  XCCL_CHECK(onecclGroupEnd());
 }
 
 void onecclScatter(
@@ -225,20 +251,20 @@ void onecclScatter(
     at::xpu::XPUStream& stream) {
   auto xcclDataType = getXcclDataType(outputs.scalar_type(), false);
   int numranks = 0, cur_rank = 0;
-  onecclCommCount(comm, &numranks);
-  onecclCommUserRank(comm, &cur_rank);
-  onecclGroupStart();
+  XCCL_CHECK(onecclCommCount(comm, &numranks));
+  XCCL_CHECK(onecclCommUserRank(comm, &cur_rank));
+  XCCL_CHECK(onecclGroupStart());
   if (cur_rank == root) {
     for (const auto r : c10::irange(numranks)) {
       if (r != root) {
         size_t send_count = inputs[r].numel();
-        onecclSend(
+        XCCL_CHECK(onecclSend(
             inputs[r].data_ptr(),
             send_count,
             xcclDataType,
             r,
             comm,
-            &stream.queue());
+            &stream.queue()));
       } else {
         // on its own rank, simply copy from the input
         outputs.copy_(inputs[r]);
@@ -246,15 +272,15 @@ void onecclScatter(
     }
   } else {
     size_t recv_count = outputs.numel();
-    onecclRecv(
+    XCCL_CHECK(onecclRecv(
         outputs.data_ptr(),
         recv_count,
         xcclDataType,
         root,
         comm,
-        &stream.queue());
+        &stream.queue()));
   }
-  onecclGroupEnd();
+  XCCL_CHECK(onecclGroupEnd());
 }
 
 static std::pair<bool, size_t> checkUniformAllToAll(
@@ -293,15 +319,15 @@ void onecclAllToAll(
     at::xpu::XPUStream& stream) {
   auto xcclDataType = getXcclDataType(dataType, false);
   int numranks = 0;
-  onecclCommCount(comm, &numranks);
+  XCCL_CHECK(onecclCommCount(comm, &numranks));
 
   auto [isUniform, uniformCount] = checkUniformAllToAll(
       sendcounts, senddispls, recvcounts, recvdispls, numranks);
 
   if (isUniform) {
     // Use native onecclAllToAll for uniform case
-    onecclAllToAll(
-        sendbuff, recvbuff, uniformCount, xcclDataType, comm, &stream.queue());
+    XCCL_CHECK(onecclAllToAll(
+        sendbuff, recvbuff, uniformCount, xcclDataType, comm, &stream.queue()));
     return;
   }
 
@@ -309,22 +335,22 @@ void onecclAllToAll(
   xccl::oneccl_group_start();
   for (const auto r : c10::irange(numranks)) {
     if (sendcounts[r] != 0) {
-      onecclSend(
+      XCCL_CHECK(onecclSend(
           ((char*)sendbuff) + senddispls[r] * size,
           sendcounts[r],
           xcclDataType,
           r,
           comm,
-          &stream.queue());
+          &stream.queue()));
     }
     if (recvcounts[r] != 0) {
-      onecclRecv(
+      XCCL_CHECK(onecclRecv(
           ((char*)recvbuff) + recvdispls[r] * size,
           recvcounts[r],
           xcclDataType,
           r,
           comm,
-          &stream.queue());
+          &stream.queue()));
     }
   }
   xccl::oneccl_group_end();
