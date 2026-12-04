@@ -137,20 +137,22 @@ struct RoundFunctor {
 
 template <typename scalar_t>
 struct RoundDecimalsFunctor {
+  using opmath_t = at::opmath_type<scalar_t>;
   scalar_t operator()(scalar_t a) const {
-    return neg_flag_
-        ? sycl::rint(
-              static_cast<at::opmath_type<scalar_t>>(a / ten_pow_decimals_)) *
-            ten_pow_decimals_
-        : sycl::rint(
-              static_cast<at::opmath_type<scalar_t>>(a * ten_pow_decimals_)) /
-            ten_pow_decimals_;
+    return neg_flag_ ? static_cast<scalar_t>(
+                           sycl::rint(static_cast<opmath_t>(a) /
+                                      ten_pow_decimals_) *
+                           ten_pow_decimals_)
+                     : static_cast<scalar_t>(
+                           sycl::rint(static_cast<opmath_t>(a) *
+                                      ten_pow_decimals_) /
+                           ten_pow_decimals_);
   }
-  RoundDecimalsFunctor(scalar_t ten_pow_decimals, bool neg_flag)
+  RoundDecimalsFunctor(opmath_t ten_pow_decimals, bool neg_flag)
       : ten_pow_decimals_(ten_pow_decimals), neg_flag_(neg_flag) {}
 
  private:
-  scalar_t ten_pow_decimals_;
+  opmath_t ten_pow_decimals_;
   bool neg_flag_;
 };
 
@@ -164,13 +166,14 @@ void round_kernel(TensorIteratorBase& iter) {
 void round_decimals_kernel(TensorIteratorBase& iter, int64_t decimals) {
   AT_DISPATCH_FLOATING_TYPES_AND2(
       ScalarType::Half, ScalarType::BFloat16, iter.dtype(), "round_xpu", [&]() {
+        using opmath_t = at::opmath_type<scalar_t>;
         bool neg_flag = false;
-        scalar_t ten_pow_decimals;
+        opmath_t ten_pow_decimals;
         if (decimals < 0) {
           decimals = -decimals;
           neg_flag = true;
         }
-        ten_pow_decimals = static_cast<scalar_t>(std::pow(10, decimals));
+        ten_pow_decimals = static_cast<opmath_t>(std::pow(10, decimals));
         gpu_kernel(
             iter, RoundDecimalsFunctor<scalar_t>(ten_pow_decimals, neg_flag));
       });
