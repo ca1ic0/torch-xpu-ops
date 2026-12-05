@@ -299,6 +299,12 @@ template <typename scalar_t>
 struct FrexpFunctor {
   std::tuple<scalar_t, int32_t> operator()(scalar_t a) const {
     using opmath_t = at::opmath_type<scalar_t>;
+    // sycl::frexp drops the sign of -0.0 in the mantissa (returns +0.0),
+    // while C99/CUDA frexp(+-0) return (+-0, 0). Handle zeros explicitly to
+    // preserve the -0.0 bit pattern of the mantissa output.
+    if (C10_UNLIKELY(static_cast<opmath_t>(a) == opmath_t(0))) {
+      return {a, 0};
+    }
     int32_t exponent;
     opmath_t mantissa = sycl::frexp(static_cast<opmath_t>(a), &exponent);
     return {static_cast<scalar_t>(mantissa), exponent};
