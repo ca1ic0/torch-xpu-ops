@@ -60,12 +60,12 @@ void upsample_bicubic2d_kernel(
     // Interpolation kernel
     accscalar_t real_x = area_pixel_compute_source_index(
         width_scale, output_x, align_corners, /*cubic=*/true);
-    int in_x = floorf(real_x);
+    int in_x = static_cast<int>(sycl::floor(real_x));
     accscalar_t t_x = real_x - in_x;
 
     accscalar_t real_y = area_pixel_compute_source_index(
         height_scale, output_y, align_corners, /*cubic=*/true);
-    int in_y = floorf(real_y);
+    int in_y = static_cast<int>(sycl::floor(real_y));
     accscalar_t t_y = real_y - in_y;
     for (int n = 0; n < nbatch; n++) {
       for (int c = 0; c < channels; c++) {
@@ -221,12 +221,12 @@ void upsample_bicubic2d_backward_kernel(
 
   accscalar_t real_x = area_pixel_compute_source_index(
       width_scale, output_x, align_corners, /*cubic=*/true);
-  int input_x = floorf(real_x);
+  int input_x = static_cast<int>(sycl::floor(real_x));
   accscalar_t t_x = real_x - input_x;
 
   accscalar_t real_y = area_pixel_compute_source_index(
       height_scale, output_y, align_corners, /*cubic=*/true);
-  int input_y = floorf(real_y);
+  int input_y = static_cast<int>(sycl::floor(real_y));
   accscalar_t t_y = real_y - input_y;
 
   accscalar_t x_coeffs[4];
