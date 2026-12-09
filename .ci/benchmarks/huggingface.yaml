@@ -81,10 +81,13 @@ batch_size:
 # it as `--inductor-config emulate_precision_casts=True`, only for inference
 # accuracy runs of the listed models in float16/bfloat16/amp_fp16/amp_bf16 (not float32, training or performance).
 # It makes Inductor match eager autocast rounding semantics (see timm_models.yaml).
-# Workaround for intel/torch-xpu-ops#6293 (fp16, SDPA math decomposition rounding)
-# and #6424 (amp_bf16); remove the entry once those issues are fixed.
-emulate_precision_casts:
-  - openai/whisper-tiny
+# Currently empty: openai/whisper-tiny was removed in intel/torch-xpu-ops#6571 —
+# since pytorch#208459 the explicit tl.fma runtime helpers bypass the "no FMA
+# contraction" setting and break whisper bf16 accuracy when the flag is on,
+# while bf16/fp16/amp_bf16 inference all pass with the flag off (the original
+# workarounds #6293/#6424 are closed). Re-add a model here only if its fp16 /
+# amp_bf16 accuracy regresses without eager-matching casts.
+emulate_precision_casts: []
 
 
 tolerance:
