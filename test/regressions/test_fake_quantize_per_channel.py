@@ -36,6 +36,40 @@ class TestFakeQuantizePerChannel(TestCase):
         self.assertEqual(actual.cpu(), expected)
         self.assertEqual(actual_mask.cpu(), expected_mask)
 
+    # Regression test for https://github.com/intel/torch-xpu-ops/issues/6541
+    # With a 32-bit quantization range and a float zero_point, the functor
+    # clamped the int64 quantized value through fminf/fmaxf, which narrow the
+    # int64 bounds to float32 (quant_max 2147483647 -> 2147483648.0f) and let
+    # the output exceed quant_max. The qval rounding now mirrors the CPU
+    # float zero-point path (std::lrintf narrowing) and the clamp is done in
+    # int64, so XPU matches CPU bit for bit.
+    def test_int64_range_float_zero_point_matches_cpu(self):
+        op = torch.ops.aten.fake_quantize_per_channel_affine_cachemask.default
+        qmin, qmax = -(2**31), 2**31 - 1
+        input_cpu = torch.tensor(
+            [[16777217.0], [2147483647.0], [3e9], [-2147483647.0]],
+            dtype=torch.float64,
+        )
+        scale_cpu = torch.tensor([1.0], dtype=torch.float32)
+        zero_point_cpu = torch.tensor([0.0], dtype=torch.float32)
+
+        expected, expected_mask = op(
+            input_cpu, scale_cpu, zero_point_cpu, 1, qmin, qmax
+        )
+        actual, actual_mask = op(
+            input_cpu.to("xpu"),
+            scale_cpu.to("xpu"),
+            zero_point_cpu.to("xpu"),
+            1,
+            qmin,
+            qmax,
+        )
+
+        self.assertEqual(actual.cpu(), expected)
+        self.assertEqual(actual_mask.cpu(), expected_mask)
+        self.assertFalse(bool((actual > qmax).any()))
+        self.assertFalse(bool((actual < qmin).any()))
+
 
 if __name__ == "__main__":
     run_tests()

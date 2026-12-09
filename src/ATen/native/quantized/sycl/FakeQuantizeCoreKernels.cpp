@@ -234,6 +234,15 @@ inline long int lrint_impl(scalar_t num) {
   return static_cast<long int>(sycl::rint(num));
 }
 
+// CPU parity: the CPU float zero-point path rounds the scaled value through
+// std::lrintf, whose argument is narrowed to float, so the quantized value
+// carries float32 rounding for wide-magnitude inputs
+// (_fake_quant_per_channel_cachemask_cpu_helper in QuantizedOpKernels.cpp).
+template <typename scalar_t>
+inline long int lrintf_impl(scalar_t num) {
+  return static_cast<long int>(sycl::rint(static_cast<float>(num)));
+}
+
 template <typename SelfType, typename scalar_t>
 struct FakeQuantPerChannelCachemaskHelperAFunctor {
   bool operator()(
@@ -241,7 +250,7 @@ struct FakeQuantPerChannelCachemaskHelperAFunctor {
       const float scale,
       const scalar_t zero_point) const {
     const float inv_scale = 1.0f / scale;
-    const auto qval = lrint_impl(input_val * inv_scale + zero_point);
+    const auto qval = lrintf_impl(input_val * inv_scale + zero_point);
     return ((quant_min_ <= qval) && (qval <= quant_max_));
   }
   FakeQuantPerChannelCachemaskHelperAFunctor(
@@ -261,9 +270,17 @@ struct FakeQuantPerChannelCachemaskHelperBFunctor {
       const float scale,
       const scalar_t zero_point) const {
     const float inv_scale = 1.0f / scale;
-    const auto qval = lrint_impl(input_val * inv_scale + zero_point);
-    const auto bounded_qval = fminf(quant_max_, fmaxf(quant_min_, qval));
-    return (bounded_qval - zero_point) * scale;
+    const auto qval = lrintf_impl(input_val * inv_scale + zero_point);
+    // Clamp in int64. fminf/fmaxf narrow int64 bounds through float32, so a
+    // 32-bit quant_max (2147483647) rounds up to 2147483648.0f and the output
+    // exceeds quant_max. CPU clamps through std::fmin/std::fmax, whose
+    // integer arguments promote to double, i.e. exact integer clamping.
+    // Compute the dequantization in double like the CPU chain
+    // (clamped - zero_point) * scale, then narrow once to SelfType.
+    const auto bounded_qval = sycl::clamp(qval, quant_min_, quant_max_);
+    return static_cast<SelfType>(
+        (static_cast<double>(bounded_qval) - static_cast<double>(zero_point)) *
+        static_cast<double>(scale));
   }
   FakeQuantPerChannelCachemaskHelperBFunctor(
       const int64_t quant_min,
