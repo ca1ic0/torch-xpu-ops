@@ -299,8 +299,11 @@ struct FakeQuantPerChannelCachemaskHelperCFunctor {
       const float scale,
       const int64_t zero_point) const {
     const float inv_scale = 1.0f / scale;
-    const auto qval =
-        static_cast<int64_t>(sycl::rint(input_val * inv_scale)) + zero_point;
+    // Mirror the CPU int32 zero-point mask path, where the zero point is
+    // added to the rounded value in the input dtype's arithmetic (float32
+    // for float32 inputs), not in exact int64.
+    const auto qval = static_cast<int64_t>(
+        static_cast<int32_t>(zero_point) + sycl::rint(input_val * inv_scale));
     return ((quant_min_ <= qval) && (qval <= quant_max_));
   }
   FakeQuantPerChannelCachemaskHelperCFunctor(
@@ -320,10 +323,16 @@ struct FakeQuantPerChannelCachemaskHelperDFunctor {
       const float scale,
       const int64_t zero_point) const {
     const float inv_scale = 1.0f / scale;
-    const auto qval =
-        static_cast<int64_t>(sycl::rint(input_val * inv_scale)) + zero_point;
+    const auto qval = static_cast<int64_t>(
+        static_cast<int32_t>(zero_point) + sycl::rint(input_val * inv_scale));
     const auto bounded_qval = sycl::clamp(qval, quant_min_, quant_max_);
-    return (bounded_qval - zero_point) * scale;
+    // Dequantize in double like the CPU int32 zero-point path
+    // (QuantizedOpKernels.cpp); the previous (int64 - int64) * float chain
+    // evaluated in float32 and lost magnitudes above 2^24 before narrowing
+    // to SelfType.
+    return static_cast<SelfType>(
+        (static_cast<double>(bounded_qval) - static_cast<double>(zero_point)) *
+        static_cast<double>(scale));
   }
   FakeQuantPerChannelCachemaskHelperDFunctor(
       const int64_t quant_min,
