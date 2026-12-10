@@ -39,7 +39,12 @@ if (iter.input_dtype() == kComplexHalf) {
 }
 ```
 
-in both `norm_launch_kernel` and `powsum_launch_kernel`.
+in both `norm_launch_kernel` and `powsum_launch_kernel`. Instantiating the
+reduce ops with `scalar_t = c10::complex<at::Half>` needs one support change
+in `SharedReduceOps.h`: `std::abs` has no overload for `c10::complex<c10::Half>`
+(`std::complex` cannot hold `c10::Half`), so a new `abs_for_norm` helper
+widens that input to `c10::complex<float>` before `std::abs`; every
+pre-existing instantiation keeps taking `std::abs` unchanged.
 
 ## Validation (B580, torch 2.17.0.dev20261209 wheel → patched build)
 
