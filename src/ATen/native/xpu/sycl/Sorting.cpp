@@ -21,6 +21,9 @@ DISABLE_RETURN_TYPE_WARNING_BEGIN
 #include <ATen/native/CanUse32BitIndexMath.h>
 #include <ATen/native/TensorIterator.h>
 #include <ATen/native/xpu/sycl/SortingCommon.h>
+
+#include <cstdint>
+#include <limits>
 #include <ATen/native/xpu/sycl/SortingKernels.h>
 #include <ATen/native/xpu/sycl/SortingRadixSelect.h>
 #include <c10/macros/Macros.h>
@@ -187,6 +190,8 @@ void gather_median_kernel_func(
 
   int* smem = static_cast<int*>(syclexp::get_work_group_scratch_memory());
   index_t* num_nan = (index_t*)(smem + 32);
+  int32_t* min_index =
+      (int32_t*)(smem + 32 + sizeof(index_t) / sizeof(int32_t));
 
   index_t slice = item.get_group_linear_id();
 
@@ -245,15 +250,35 @@ void gather_median_kernel_func(
 
   valuesSliceStart[0] = median;
 
-  // Find the index of the median value in the slice
+  // Find the index of the median value in the slice. Ties are resolved to
+  // the first occurrence with a work-group local minimum (mirrors CUDA,
+  // pytorch#165762): the previous last-write-wins store raced across
+  // work-items, so the reported index for a tied value was effectively
+  // arbitrary.
+  if (item.get_local_id(0) == 0) {
+    min_index[0] = std::numeric_limits<int32_t>::max();
+  }
+  sycl::group_barrier(item.get_group());
   for (index_t i = item.get_local_id(0); i < inputSliceSize;
        i += item.get_local_range(0)) {
+    // Conservative early exit once a smaller match has been recorded.
+    if (i >= static_cast<index_t>(min_index[0])) {
+      break;
+    }
     scalar_t val = inputSliceStart[i * inputWithinSliceStride];
     if (val == median || (at::_isnan(val) && at::_isnan(median))) {
-      indicesSliceStart[0] = i;
+      sycl::atomic_ref<
+          int32_t,
+          sycl::memory_order::relaxed,
+          sycl::memory_scope::work_group,
+          sycl::access::address_space::local_space>
+          min_ref(min_index[0]);
+      min_ref.fetch_min(static_cast<int32_t>(i));
       break;
     }
   }
+  sycl::group_barrier(item.get_group());
+  indicesSliceStart[0] = static_cast<int64_t>(min_index[0]);
 }
 
 template <typename scalar_t, typename index_t, int Dim>
@@ -272,6 +297,7 @@ void gather_kth_value_kernel_func(
   auto item = syclext::this_work_item::get_nd_item<1>();
 
   int* smem = static_cast<int*>(syclexp::get_work_group_scratch_memory());
+  int32_t* min_index = (int32_t*)(smem + 32);
 
   index_t slice = item.get_group_linear_id();
 
@@ -302,28 +328,37 @@ void gather_kth_value_kernel_func(
       &kValue,
       item);
 
-  // Find the index of the k-th highest element
-  index_t kValueIndex = 0;
-  bool foundKValue = false;
-
+  // Find the index of the k-th highest element. Ties are resolved to the
+  // first occurrence with a work-group local minimum (mirrors CUDA,
+  // pytorch#165762): the previous last-write-wins store raced across
+  // work-items, and when every racing item exited the loop before the
+  // winning store landed, the index output could even stay uninitialized.
+  if (item.get_local_id(0) == 0) {
+    min_index[0] = std::numeric_limits<int32_t>::max();
+  }
+  sycl::group_barrier(item.get_group());
   for (index_t i = item.get_local_id(0); i < inputSliceSize;
        i += item.get_local_range(0)) {
-    bool inRange = (i < inputSliceSize);
-    scalar_t v = inRange ? inputSliceStart[i * inputWithinSliceStride]
-                         : static_cast<scalar_t>(0);
-    bool isKValue =
-        inRange && ((v == kValue) || (at::_isnan(v) && at::_isnan(kValue)));
+    // Conservative early exit once a smaller match has been recorded.
+    if (i >= static_cast<index_t>(min_index[0])) {
+      break;
+    }
+    scalar_t v = inputSliceStart[i * inputWithinSliceStride];
+    bool isKValue = (v == kValue) || (at::_isnan(v) && at::_isnan(kValue));
     if (isKValue) {
-      kValueIndex = i;
-      foundKValue = true;
+      sycl::atomic_ref<
+          int32_t,
+          sycl::memory_order::relaxed,
+          sycl::memory_scope::work_group,
+          sycl::access::address_space::local_space>
+          min_ref(min_index[0]);
+      min_ref.fetch_min(static_cast<int32_t>(i));
       break;
     }
   }
-
-  if (foundKValue) {
-    valuesSliceStart[0] = kValue;
-    indicesSliceStart[0] = kValueIndex;
-  }
+  sycl::group_barrier(item.get_group());
+  valuesSliceStart[0] = kValue;
+  indicesSliceStart[0] = static_cast<int64_t>(min_index[0]);
 }
 
 // kernel to find the median, and its index, of the values along dimension dim
@@ -345,7 +380,7 @@ void gatherMedian(
 
   int64_t local_size = at::xpu::getKernelMaxWorkGroupSize<
       gather_median_kernel_func<scalar_t, index_t, Dim>>();
-  int slm_size = 32 * sizeof(int) + sizeof(index_t);
+  int slm_size = 32 * sizeof(int) + sizeof(index_t) + sizeof(int32_t);
   sycl_kernel_submit<gather_median_kernel_func<scalar_t, index_t, Dim>>(
       numInputSlices * local_size,
       local_size,
@@ -382,7 +417,7 @@ void gatherKthValue(
 
   int64_t local_size = at::xpu::getKernelMaxWorkGroupSize<
       gather_kth_value_kernel_func<scalar_t, index_t, Dim>>();
-  int slm_size = 32 * sizeof(int);
+  int slm_size = 32 * sizeof(int) + sizeof(int32_t);
   sycl_kernel_submit<gather_kth_value_kernel_func<scalar_t, index_t, Dim>>(
       numInputSlices * local_size,
       local_size,

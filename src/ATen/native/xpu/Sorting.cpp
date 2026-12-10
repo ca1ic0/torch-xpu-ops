@@ -18,6 +18,9 @@
 #include <ATen/native/DispatchStub.h>
 #include <ATen/native/ReduceOpsUtils.h>
 #include <ATen/native/Sorting.h>
+
+#include <cstdint>
+#include <limits>
 #include <ATen/native/TensorIterator.h>
 
 #include <ATen/native/SortingUtils.h>
@@ -39,13 +42,17 @@ std::tuple<Tensor&, Tensor&> median_with_indices_impl(
     int64_t dim,
     bool keepdim,
     bool ignore_nan) {
-  // See note [Writing Nondeterministic Operations]
-  // If there are duplicate elements of a median value, the procedure for
-  // choosing which of the duplicates to use for the indices output is
-  // nondeterministic.
-  at::globalContext().alertNotDeterministic("median XPU with indices output");
-
   dim = at::maybe_wrap_dim(dim, self.dim());
+  int64_t slicesize = self.dim() == 0 ? 1 : self.size(dim);
+  // The tie-index scan uses a 32-bit work-group local minimum slot.
+  TORCH_CHECK(
+      slicesize <= std::numeric_limits<int32_t>::max(),
+      "median(): dimension ",
+      dim,
+      " is too large (",
+      slicesize,
+      "). The current XPU implementation supports dimension sizes up to ",
+      std::numeric_limits<int32_t>::max());
   Tensor in = self.dim() > 0 ? self.contiguous() : self.unsqueeze(0);
 
   checkDeviceType("median", {values, indices}, self.device().type());
@@ -152,6 +159,16 @@ std::tuple<Tensor&, Tensor&> kthvalue_out_impl(
       k >= 1 && k <= slicesize,
       "kthvalue(): selected number k out of range for dimension ",
       dim);
+  // The tie-index scan uses a 32-bit work-group local minimum slot
+  // (mirrors the CUDA limit, pytorch#165762).
+  TORCH_CHECK(
+      slicesize <= std::numeric_limits<int32_t>::max(),
+      "kthvalue(): dimension ",
+      dim,
+      " is too large (",
+      slicesize,
+      "). The current XPU implementation supports dimension sizes up to ",
+      std::numeric_limits<int32_t>::max());
 
   at::assert_no_overlap(self, values);
 
@@ -189,11 +206,6 @@ std::tuple<Tensor&, Tensor&> kthvalue_out_xpu(
     bool keepdim,
     Tensor& values,
     Tensor& indices) {
-  // See note [Writing Nondeterministic Operations]
-  // If there are duplicate elements of the kth value, the procedure for
-  // choosing which of the duplicates to use for the indices output is
-  // nondeterministic.
-  at::globalContext().alertNotDeterministic("kthvalue XPU");
   auto result =
       kthvalue_out_impl(values, indices, self.contiguous(), k, dim, keepdim);
   return result;
