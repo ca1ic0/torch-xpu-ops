@@ -176,9 +176,14 @@ void isin_kernel(
     const Tensor& out) {
   std::vector<int64_t> bc_shape(elements.dim(), 1);
   bc_shape.push_back(-1);
+  // reshape (not view): test_elements is user input and may be a
+  // multi-dimensional tensor that cannot be flattened without a copy
+  // (e.g. a transposed matrix), which view() rejects with "view size is
+  // not compatible"; numpy.isin and the CPU kernel accept such input.
+  auto test_elements_bc = test_elements.reshape(bc_shape);
   out.copy_(
-      invert ? elements.unsqueeze(-1).ne(test_elements.view(bc_shape)).all(-1)
-             : elements.unsqueeze(-1).eq(test_elements.view(bc_shape)).any(-1));
+      invert ? elements.unsqueeze(-1).ne(test_elements_bc).all(-1)
+             : elements.unsqueeze(-1).eq(test_elements_bc).any(-1));
 }
 
 struct Msg {
