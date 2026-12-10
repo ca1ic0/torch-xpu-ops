@@ -50,7 +50,13 @@ void norm_kernel_xpu_impl(TensorIterator& iter, double p) {
 }
 
 void norm_launch_kernel(TensorIterator& iter, double ord) {
-  if (iter.dtype(0) == kHalf) {
+  // NB: kComplexHalf must be handled before the output-dtype fast paths below:
+  // the norm of a complex32 tensor has a float16 output, and dispatching on
+  // the output dtype alone reads each c10::complex<Half> element as a plain
+  // at::Half, silently dropping every imaginary component.
+  if (iter.input_dtype() == kComplexHalf) {
+    return norm_kernel_xpu_impl<c10::complex<at::Half>, float>(iter, ord);
+  } else if (iter.dtype(0) == kHalf) {
     return norm_kernel_xpu_impl<at::Half, float>(iter, ord);
   } else if (iter.input_dtype() == kHalf && iter.dtype(0) == kFloat) {
     // type promotion that does cast and reduction in a single kernel
@@ -104,7 +110,10 @@ void powsum_kernel_xpu_impl(TensorIterator& iter, double p) {
 }
 
 void powsum_launch_kernel(TensorIterator& iter, double ord) {
-  if (iter.dtype(0) == kHalf) {
+  // See NB on kComplexHalf in norm_launch_kernel above.
+  if (iter.input_dtype() == kComplexHalf) {
+    return powsum_kernel_xpu_impl<c10::complex<at::Half>, float>(iter, ord);
+  } else if (iter.dtype(0) == kHalf) {
     return powsum_kernel_xpu_impl<at::Half, float>(iter, ord);
   } else if (iter.input_dtype() == kHalf && iter.dtype(0) == kFloat) {
     // type promotion that does cast and reduction in a single kernel
