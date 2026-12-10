@@ -95,6 +95,21 @@ void float8_copy_kernel_xpu(TensorIteratorBase& iter) {
         gpu_kernel(iter, CopyScalarFunc<Float8_e5m2fnuz>());
         break;
     }
+  } else if (dtype == kFloat8_e5m3fnu) {
+    switch (other_dtype) {
+      case kFloat:
+        gpu_kernel_nocast(iter, CastScalarFunc<float, Float8_e5m3fnu>());
+        break;
+      case kHalf:
+        gpu_kernel_nocast(iter, CastScalarFunc<Half, Float8_e5m3fnu>());
+        break;
+      case kBFloat16:
+        gpu_kernel_nocast(iter, CastScalarFunc<BFloat16, Float8_e5m3fnu>());
+        break;
+      default:
+        gpu_kernel(iter, CopyScalarFunc<Float8_e5m3fnu>());
+        break;
+    }
   } else if (dtype == kFloat8_e8m0fnu) {
     switch (other_dtype) {
       case kFloat:
