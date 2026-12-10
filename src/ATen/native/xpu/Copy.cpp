@@ -229,10 +229,16 @@ void _copy_xpu(TensorIterator& iter, bool non_blocking) {
 
     // propagate the correct conjugate bit
     dst_contig._set_conj(dst.is_conj());
-    src_contig._set_conj(iter.tensor(1).is_conj());
-
+    // NB: don't re-apply the source conj/neg bits here. When the source is a
+    // conjugate/negative view, materializing src_contig above (the broadcast
+    // expand followed by .contiguous(), or the dtype conversion) already
+    // produced the logical values and cleared the bits, so setting them again
+    // makes the recursive copy_ below transform the data a second time
+    // (conj(conj(x)) == x): a broadcast cpu.conj() -> xpu copy silently wrote
+    // the physical values. When the view was already contiguous,
+    // contiguous() returned it with its bits intact and the recursive copy
+    // applies the transform exactly once through the iterator fixups.
     dst_contig._set_neg(dst.is_neg());
-    src_contig._set_neg(iter.tensor(1).is_neg());
 
     // perform a same-dtype copy on contiguous tensors
     TORCH_INTERNAL_ASSERT(dst_contig.sizes().equals(src_contig.sizes()));
