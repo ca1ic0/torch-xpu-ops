@@ -229,6 +229,14 @@ class IndexKernel {
     }
     glb_batch_group = id.glb_batch / cfg_.index_num_;
     glb_batch_group_loc_off = cfg_.iinfo_.data[idx_off];
+    // Validate the raw index before it is used to form an address. CUDA
+    // asserts the same condition on the device in Indexing.cu so that an
+    // out-of-range index never reaches a store; without this check an
+    // out-of-range value (in particular a large negative one) silently
+    // stores out of bounds.
+    SYCL_KERNEL_ASSERT(
+        glb_batch_group_loc_off >= 0 &&
+        glb_batch_group_loc_off < cfg_.indexing_dimension_size_);
     glb_batch_group_loc_off = glb_batch_group_loc_off >= 0
         ? glb_batch_group_loc_off
         : cfg_.indexing_dimension_size_ + glb_batch_group_loc_off;
