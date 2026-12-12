@@ -261,10 +261,27 @@ struct UniqueDimLessFunctor {
     for (int64_t i = 0; i < n_; ++i) {
       scalar_t lhs = c10::load(&input_flat_ptr_[i + a * n_]);
       scalar_t rhs = c10::load(&input_flat_ptr_[i + b * n_]);
-      if (lhs < rhs) {
-        return true;
-      } else if (lhs > rhs) {
-        return false;
+      if constexpr (std::is_floating_point_v<scalar_t>) {
+        // Raw < and > are both false around NaN, so this comparator is not
+        // a strict weak ordering and the sort result is undefined as soon
+        // as a NaN is present (#5562). Order NaN after every number like
+        // the dim=None path's std::isless and at::sort do.
+        bool lhs_nan = std::isnan(lhs);
+        bool rhs_nan = std::isnan(rhs);
+        if (lhs_nan || rhs_nan) {
+          return rhs_nan && !lhs_nan;
+        }
+        if (std::isless(lhs, rhs)) {
+          return true;
+        } else if (std::isless(rhs, lhs)) {
+          return false;
+        }
+      } else {
+        if (lhs < rhs) {
+          return true;
+        } else if (lhs > rhs) {
+          return false;
+        }
       }
     }
     return false;
@@ -289,6 +306,13 @@ struct UniqueDimEqualFunctor {
     for (int64_t i = 0; i < n_; ++i) {
       scalar_t lhs = c10::load(&input_flat_ptr_[i + a * n_]);
       scalar_t rhs = c10::load(&input_flat_ptr_[i + b * n_]);
+      if constexpr (std::is_floating_point_v<scalar_t>) {
+        // Two NaN elements count as equal so NaN sub-tensors collapse to one
+        // output row, matching numpy and the dim=None path (#5562).
+        if (std::isnan(lhs) && std::isnan(rhs)) {
+          continue;
+        }
+      }
       if (lhs != rhs) {
         return false;
       }
@@ -310,6 +334,12 @@ struct UniqueDimNotEqualFunctor {
     for (int64_t i = 0; i < n_; ++i) {
       scalar_t lhs = c10::load(&input_flat_ptr_[i + a * n_]);
       scalar_t rhs = c10::load(&input_flat_ptr_[i + b * n_]);
+      if constexpr (std::is_floating_point_v<scalar_t>) {
+        // Mirror UniqueDimEqualFunctor: two NaN elements are one group.
+        if (std::isnan(lhs) && std::isnan(rhs)) {
+          continue;
+        }
+      }
       if (lhs != rhs) {
         return true;
       }
