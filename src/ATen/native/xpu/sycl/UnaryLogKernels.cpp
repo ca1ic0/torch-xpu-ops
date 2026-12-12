@@ -81,11 +81,41 @@ void log10_kernel(TensorIteratorBase& iter) {
       [&]() { gpu_kernel(iter, Log10Functor<scalar_t>()); });
 }
 
+// |1+z|^2 - 1 kept in the upstream x*(x+2) + y*y form so that tiny inputs
+// preserve their 2*x term (computing (1+x)^2 first would round it away), but
+// the branch is selected on |r| instead of |z|: near the unit circle the
+// plain log(hypot(1+x, y)) fallback cancels log|1+z| away, while log1p(r)
+// stays accurate (the x*(x+2) form avoids the 1+x rounding). This mirrors
+// the upstream MPS remedy for the same defect (pytorch#201093, #5723).
+template <typename T>
+c10::complex<T> log1p_compensated(const c10::complex<T>& z) {
+  T x = z.real();
+  T y = z.imag();
+  T theta = std::atan2(y, x + T(1));
+  T r = x * (T(2) + x) + y * y;
+  // Take the log1p(r) branch near the unit circle (|r| small, where the
+  // hypot fallback cancels) and everywhere the old |z| < 0.5 gate already
+  // used it, so no input changes branch in a way that loses accuracy.
+  if (sycl::fabs(r) < T(0.5) || std::abs(z) < T(0.5)) {
+    if (r == T(0)) {
+      // |1+z|^2 == 1 exactly (also reachable outside the old |z| < 0.5
+      // gate, e.g. z = -2): the real part is log(|1+z|) = log(1) = 0.
+      return {T(0), theta};
+    }
+    return {T(0.5) * std::log1p(r), theta};
+  }
+  return {std::log(sycl::hypot(x + T(1), y)), theta};
+}
+
 template <typename scalar_t>
 struct Log1pFunctor {
   scalar_t operator()(scalar_t x) const {
     if constexpr (c10::is_complex<scalar_t>::value) {
-      return std::log1p(x);
+      // Complex log1p has no low-precision shortcut: the float32 device
+      // formula loses the real part near the unit circle while the CPU
+      // result is computed in double. Upcast so complex64 matches CPU.
+      return static_cast<scalar_t>(log1p_compensated<double>(
+          static_cast<c10::complex<double>>(x)));
     } else {
       using opmath_t = at::opmath_type<scalar_t>;
       return sycl::log1p(static_cast<opmath_t>(x));
