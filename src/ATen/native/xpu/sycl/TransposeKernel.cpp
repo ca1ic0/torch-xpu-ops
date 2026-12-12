@@ -338,8 +338,12 @@ static bool detect_batch_transpose(
       if (total_sgs < thread_slots)
         return false;
 
-      // 2) SLM per WG must not exceed per-subslice budget at max
-      //    thread-slot-limited concurrency
+      // 2) SLM per WG: require SLM to host at least half of the
+      //    thread-slot-limited concurrency. Requiring the full concurrency
+      //    rejected the 32x33 fp32 tile on 64KB-SLM parts (Arc A770:
+      //    4224B > 64KB / 16 WGs) and pushed every fp32 transpose onto the
+      //    generic copy kernel, 4-9x slower than the tiled kernel (#6106);
+      //    the one work-group of lost occupancy is negligible next to it.
       int64_t elem_size = src.element_size();
       int64_t slm_pad = (elem_size <= 2) ? 2 : 1;
       int64_t slm_per_wg = TILE_DIM * (TILE_DIM + slm_pad) * elem_size;
@@ -349,9 +353,8 @@ static bool detect_batch_transpose(
           at::xpu::getCurrentDeviceProperties()->gpu_hw_threads_per_eu;
       int64_t slots_per_xc = eu_per_xc * hw_thr;
       int64_t concurrent_wgs = slots_per_xc / sgs_per_wg;
-      int64_t slm_per_wg_upbound =
-          at::xpu::getDeviceLocalMemSize() / concurrent_wgs;
-      if (slm_per_wg > slm_per_wg_upbound)
+      int64_t slm_fits = at::xpu::getDeviceLocalMemSize() / slm_per_wg;
+      if (slm_fits * 2 < concurrent_wgs)
         return false;
 
       batch_size = b;
