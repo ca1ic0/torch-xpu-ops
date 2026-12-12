@@ -19,9 +19,13 @@ namespace at::native::xpu {
 template <typename scalar_t>
 struct RenormScalarFactorFunctor {
   scalar_t operator()(scalar_t norm) const {
-    const auto eps = static_cast<scalar_t>(1e-7);
+    // The branch only runs when norm > maxnorm >= 0, so norm > 0 and the
+    // division is safe; dividing by norm exactly is what renorm promises
+    // (renormalised rows reach max_norm), while the historical norm + 1e-7
+    // guard leaves rows arbitrarily short for small max_norm (#6128, mirrors
+    // the upstream CPU/CUDA fix proposal in pytorch#204132).
     const auto one = static_cast<scalar_t>(1.0);
-    return (norm > maxnorm_elm) ? maxnorm_elm / (norm + eps) : one;
+    return (norm > maxnorm_elm) ? maxnorm_elm / norm : one;
   }
 
   RenormScalarFactorFunctor(scalar_t maxnorm_elm) : maxnorm_elm(maxnorm_elm) {}

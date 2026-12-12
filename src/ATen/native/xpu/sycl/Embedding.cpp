@@ -144,8 +144,9 @@ void renorm_kernel(
   sycl::group_barrier(item.get_group());
 
   if (smem_[0] > max_norm) {
-    auto factor = static_cast<scalar_t>(
-        max_norm / (smem_[0] + std::numeric_limits<accscalar_t>::epsilon()));
+    // smem_[0] > max_norm >= 0 guarantees a positive denominator; scale
+    // exactly so the renormalised row reaches max_norm (#6128).
+    auto factor = static_cast<scalar_t>(max_norm / smem_[0]);
     for (int i = tid; i < dim; i += sgSize) {
       weights[base_index + i * weights_stride1] *= factor;
     }
