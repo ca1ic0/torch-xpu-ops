@@ -159,6 +159,15 @@ def _test_peak_memory_foreach(self, device, dtype, optim_info):
                 else:
                     nintermediates = 4
 
+        elif optim_cls.__name__ == "Muon":
+            # Muon multi-tensor Newton-Schulz keeps more device memory live
+            # than a single intermediate list: the bf16 copies of `updates`,
+            # plus the per-tensor scalar outputs of _foreach_norm and
+            # _foreach_clamp_min (every small allocation rounds up to a full
+            # 512-byte minimum block), stay allocated together with the
+            # updates until the clamped norms are deleted. Measured on BMG:
+            # mt peak = st + ~2.6 intermediate lists.
+            nintermediates = 3
         elif optim_cls.__name__ in ["NAdam", "Adagrad", "RMSprop", "Adafactor"]:
             # NAdam uses two intermediates at the same time (grads & exp_avg_sq_sqrt)
             # Adagrad uses std and grads at the same time
