@@ -376,11 +376,14 @@ WelfordDataLN WelfordCombine(
     U count = dataA.count + dataB.count;
     U mean, sigma2;
     if (count > decltype(dataB.count){0}) {
-      auto coef = sycl::native::recip(count);
-      auto nA = dataA.count * coef;
-      auto nB = dataB.count * coef;
-      mean = nA * dataA.mean + nB * dataB.mean;
-      sigma2 = dataA.sigma2 + dataB.sigma2 + delta * delta * dataA.count * nB;
+      // Same formulation as upstream WelfordOps::combine (SharedReduceOps.h):
+      // proper division keeps the combined mean bit-exact whenever the two
+      // partial means already agree (e.g. constant input rows); the previous
+      // recip()-weighted average could move it by 1 ulp.
+      auto nb_over_n = dataB.count / count;
+      mean = dataA.mean + delta * nb_over_n;
+      sigma2 =
+          dataA.sigma2 + dataB.sigma2 + delta * delta * dataA.count * nb_over_n;
     } else {
       mean = U(0);
       sigma2 = U(0);
