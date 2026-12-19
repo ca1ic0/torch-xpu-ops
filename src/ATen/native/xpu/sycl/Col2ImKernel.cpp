@@ -25,56 +25,59 @@
 
 #include <ATen/native/xpu/sycl/Col2ImKernel.h>
 
+#include <limits>
+
 namespace at::native::xpu {
 
-template <typename T>
+template <typename T, typename index_t>
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
 void col2im_ff_kernel(
     const T* in_data,
-    const int64_t channels,
-    const int64_t height,
-    const int64_t width,
-    const int64_t output_height,
-    const int64_t output_width,
-    const int64_t kernel_h,
-    const int64_t kernel_w,
-    const int64_t pad_h,
-    const int64_t pad_w,
-    const int64_t stride_h,
-    const int64_t stride_w,
-    const int64_t dilation_h,
-    const int64_t dilation_w,
+    const index_t channels,
+    const index_t height,
+    const index_t width,
+    const index_t output_height,
+    const index_t output_width,
+    const index_t kernel_h,
+    const index_t kernel_w,
+    const index_t pad_h,
+    const index_t pad_w,
+    const index_t stride_h,
+    const index_t stride_w,
+    const index_t dilation_h,
+    const index_t dilation_w,
     T* out_data) {
   auto itemId = syclext::this_work_item::get_nd_item<1>();
   auto in_ptr = in_data;
   auto out_ptr = out_data;
-  auto id = itemId.get_global_id(0);
-  if (id >= channels * height * width) {
+  const auto linear = itemId.get_global_id(0);
+  if (linear >= static_cast<size_t>(channels * height * width)) {
     return;
   }
 
+  const index_t id = static_cast<index_t>(linear);
   T val = static_cast<T>(0);
-  const int64_t w_im = id % width + pad_w;
-  const int64_t h_im = (id / width) % height + pad_h;
-  const int64_t c_im = id / (width * height);
-  int64_t kernel_extent_w = (kernel_w - 1) * dilation_w + 1;
-  int64_t kernel_extent_h = (kernel_h - 1) * dilation_h + 1;
+  const index_t w_im = id % width + pad_w;
+  const index_t h_im = (id / width) % height + pad_h;
+  const index_t c_im = id / (width * height);
+  index_t kernel_extent_w = (kernel_w - 1) * dilation_w + 1;
+  index_t kernel_extent_h = (kernel_h - 1) * dilation_h + 1;
   // compute the start and end of the output
-  const int64_t w_col_start =
+  const index_t w_col_start =
       (w_im < kernel_extent_w) ? 0 : (w_im - kernel_extent_w) / stride_w + 1;
-  const int64_t w_col_end = std::min(w_im / stride_w + 1, output_width);
-  const int64_t h_col_start =
+  const index_t w_col_end = std::min(w_im / stride_w + 1, output_width);
+  const index_t h_col_start =
       (h_im < kernel_extent_h) ? 0 : (h_im - kernel_extent_h) / stride_h + 1;
-  const int64_t h_col_end = std::min(h_im / stride_h + 1, output_height);
+  const index_t h_col_end = std::min(h_im / stride_h + 1, output_height);
 
-  for (int64_t h_col = h_col_start; h_col < h_col_end; h_col += 1) {
-    for (int64_t w_col = w_col_start; w_col < w_col_end; w_col += 1) {
-      int64_t h_k = (h_im - h_col * stride_h);
-      int64_t w_k = (w_im - w_col * stride_w);
+  for (index_t h_col = h_col_start; h_col < h_col_end; h_col += 1) {
+    for (index_t w_col = w_col_start; w_col < w_col_end; w_col += 1) {
+      index_t h_k = (h_im - h_col * stride_h);
+      index_t w_k = (w_im - w_col * stride_w);
       if (h_k % dilation_h == 0 && w_k % dilation_w == 0) {
         h_k /= dilation_h;
         w_k /= dilation_w;
-        int64_t data_col_index =
+        index_t data_col_index =
             (((c_im * kernel_h + h_k) * kernel_w + w_k) * output_height +
              h_col) *
                 output_width +
@@ -86,7 +89,7 @@ void col2im_ff_kernel(
   out_ptr[id] = static_cast<T>(val);
 }
 
-template <typename T>
+template <typename T, typename index_t>
 static void col2im_kernel(
     const T* data_col,
     const int64_t channels,
@@ -109,11 +112,11 @@ static void col2im_kernel(
   auto out_data = data_im;
 
   int64_t local_range =
-      at::xpu::getKernelMaxWorkGroupSize<col2im_ff_kernel<T>>();
+      at::xpu::getKernelMaxWorkGroupSize<col2im_ff_kernel<T, index_t>>();
   int64_t global_range =
       ((total_threads + local_range - 1) / local_range) * local_range;
 
-  sycl_kernel_submit<col2im_ff_kernel<T>>(
+  sycl_kernel_submit<col2im_ff_kernel<T, index_t>>(
       ::sycl::range<1>(global_range),
       ::sycl::range<1>(local_range),
       at::xpu::getCurrentXPUStream(),
@@ -207,6 +210,24 @@ void col2im_kernel(
 
   output.resize_({batch_size, n_output_plane, output_height, output_width});
 
+  // Tensor sizes alone do not bound the padded coordinates or kernel extents.
+  constexpr auto limit = std::numeric_limits<int32_t>::max();
+  const auto fits = [](int64_t size,
+                       int64_t pad,
+                       int64_t kernel,
+                       int64_t dilation,
+                       int64_t stride) {
+    return size <= limit - pad && stride <= limit && dilation <= limit &&
+        kernel - 1 <= (limit - 1) / dilation;
+  };
+  const bool use_32bit = input.numel() <= limit && output.numel() <= limit &&
+      fits(output_height,
+           pad_height,
+           kernel_height,
+           dilation_height,
+           stride_height) &&
+      fits(output_width, pad_width, kernel_width, dilation_width, stride_width);
+
   AT_DISPATCH_FLOATING_AND_COMPLEX_TYPES_AND3(
       at::ScalarType::BFloat16,
       at::ScalarType::Half,
@@ -226,11 +247,13 @@ void col2im_kernel(
                 stride_width +
             1;
 
+        const auto launch = use_32bit ? col2im_kernel<scalar_t, int32_t>
+                                      : col2im_kernel<scalar_t, int64_t>;
         for (int64_t elt = 0; elt < batch_size; elt++) {
           input_n = input.select(0, elt);
           output_n = output.select(0, elt);
 
-          col2im_kernel<scalar_t>(
+          launch(
               input_n.const_data_ptr<scalar_t>(),
               n_output_plane,
               output_height,
