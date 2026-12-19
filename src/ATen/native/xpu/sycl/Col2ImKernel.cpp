@@ -67,6 +67,19 @@ void col2im_ff_kernel(
       (h_im < kernel_extent_h) ? 0 : (h_im - kernel_extent_h) / stride_h + 1;
   const int64_t h_col_end = std::min(h_im / stride_h + 1, output_height);
 
+  if (dilation_h == 1 && dilation_w == 1) {
+    for (int64_t h_col = h_col_start; h_col < h_col_end; ++h_col) {
+      const int64_t row =
+          (c_im * kernel_h + h_im - h_col * stride_h) * kernel_w;
+      for (int64_t w_col = w_col_start; w_col < w_col_end; ++w_col) {
+        const int64_t col = row + w_im - w_col * stride_w;
+        val += in_ptr[(col * output_height + h_col) * output_width + w_col];
+      }
+    }
+    out_ptr[id] = val;
+    return;
+  }
+
   for (int64_t h_col = h_col_start; h_col < h_col_end; h_col += 1) {
     for (int64_t w_col = w_col_start; w_col < w_col_end; w_col += 1) {
       int64_t h_k = (h_im - h_col * stride_h);
