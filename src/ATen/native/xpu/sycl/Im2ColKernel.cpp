@@ -28,7 +28,7 @@
 namespace at::native::xpu {
 
 // ---------------------------------------------------------------------------
-// General per-image fallback kernel (one work-item per output window)
+// General fallback kernel (one work-item per output window)
 // ---------------------------------------------------------------------------
 
 template <typename T>
@@ -1012,18 +1012,24 @@ void im2col_kernel(
     return;
   }
 
-  // Fallback: per-image launch with contiguous input copy.
+  // Fallback uses a contiguous input.
   Tensor input_contig = input.contiguous();
   AT_DISPATCH_FLOATING_AND_COMPLEX_TYPES_AND3(
       kHalf, kBFloat16, kBool, input.scalar_type(), "im2col_xpu", [&] {
         Tensor input_n;
         Tensor output_n;
-        for (int64_t elt = 0; elt < batch_size; elt++) {
+        // Dense images can share the kernel's channel dimension.
+        const int64_t images_per_launch = batch_size > 1 &&
+                output.is_contiguous() && !output.is_alias_of(input_contig) &&
+                output.numel() <= std::numeric_limits<int32_t>::max()
+            ? batch_size
+            : 1;
+        for (int64_t elt = 0; elt < batch_size; elt += images_per_launch) {
           input_n = input_contig.select(0, elt);
           output_n = output.select(0, elt);
           im2col_per_image_launch<scalar_t>(
               input_n.const_data_ptr<scalar_t>(),
-              n_input_plane,
+              n_input_plane * images_per_launch,
               input_height,
               input_width,
               output_height,
