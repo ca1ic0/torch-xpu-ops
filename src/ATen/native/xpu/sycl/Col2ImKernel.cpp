@@ -25,6 +25,8 @@
 
 #include <ATen/native/xpu/sycl/Col2ImKernel.h>
 
+#include <limits>
+
 namespace at::native::xpu {
 
 template <typename T>
@@ -226,13 +228,19 @@ void col2im_kernel(
                 stride_width +
             1;
 
-        for (int64_t elt = 0; elt < batch_size; elt++) {
+        // Dense images can share the kernel's channel dimension.
+        const int64_t images_per_launch = batch_size > 1 &&
+                output.is_contiguous() && !output.is_alias_of(input) &&
+                output.numel() <= std::numeric_limits<int32_t>::max()
+            ? batch_size
+            : 1;
+        for (int64_t elt = 0; elt < batch_size; elt += images_per_launch) {
           input_n = input.select(0, elt);
           output_n = output.select(0, elt);
 
           col2im_kernel<scalar_t>(
               input_n.const_data_ptr<scalar_t>(),
-              n_output_plane,
+              n_output_plane * images_per_launch,
               output_height,
               output_width,
               height_col,
