@@ -1012,6 +1012,37 @@ void im2col_kernel(
     return;
   }
 
+  // Non-overlapping patches that exactly cover the image need only a reorder.
+  if (stride_height == kernel_height && stride_width == kernel_width &&
+      dilation_height == 1 && dilation_width == 1 && pad_height == 0 &&
+      pad_width == 0 && input_height % kernel_height == 0 &&
+      input_width % kernel_width == 0 && input.is_contiguous() &&
+      output.is_contiguous() && !output.is_alias_of(input) &&
+      output.scalar_type() == input.scalar_type() &&
+      (input.scalar_type() == kFloat || input.scalar_type() == kHalf ||
+       input.scalar_type() == kBFloat16)) {
+    auto patches = input.view(
+        {batch_size,
+         n_input_plane,
+         output_height,
+         kernel_height,
+         output_width,
+         kernel_width});
+    output
+        .view(
+            {batch_size,
+             n_input_plane,
+             kernel_height,
+             kernel_width,
+             output_height,
+             output_width})
+        .copy_(patches.permute({0, 1, 3, 5, 2, 4}));
+    if (!batched_input) {
+      output.resize_({n_output_plane, output_length});
+    }
+    return;
+  }
+
   // Fallback: per-image launch with contiguous input copy.
   Tensor input_contig = input.contiguous();
   AT_DISPATCH_FLOATING_AND_COMPLEX_TYPES_AND3(
