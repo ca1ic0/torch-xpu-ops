@@ -57,6 +57,28 @@ void col2im_ff_kernel(
   const int64_t w_im = id % width + pad_w;
   const int64_t h_im = (id / width) % height + pad_h;
   const int64_t c_im = id / (width * height);
+  if (stride_h == 1 && stride_w == 1) {
+    // Descending kernel indices preserve the original column summation order.
+    const int64_t kh_start = std::min(h_im / dilation_h, kernel_h - 1);
+    const int64_t kw_start = std::min(w_im / dilation_w, kernel_w - 1);
+    for (int64_t kh = kh_start; kh >= 0; --kh) {
+      const int64_t h_col = h_im - kh * dilation_h;
+      if (h_col >= output_height) {
+        break;
+      }
+      for (int64_t kw = kw_start; kw >= 0; --kw) {
+        const int64_t w_col = w_im - kw * dilation_w;
+        if (w_col >= output_width) {
+          break;
+        }
+        const int64_t row = (c_im * kernel_h + kh) * kernel_w + kw;
+        val += in_ptr[(row * output_height + h_col) * output_width + w_col];
+      }
+    }
+    out_ptr[id] = val;
+    return;
+  }
+
   int64_t kernel_extent_w = (kernel_w - 1) * dilation_w + 1;
   int64_t kernel_extent_h = (kernel_h - 1) * dilation_h + 1;
   // compute the start and end of the output
