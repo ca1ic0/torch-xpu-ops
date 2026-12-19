@@ -207,6 +207,34 @@ void col2im_kernel(
 
   output.resize_({batch_size, n_output_plane, output_height, output_width});
 
+  // Tiles that exactly cover the image need no overlap reduction.
+  if (stride_height == kernel_height && stride_width == kernel_width &&
+      dilation_height == 1 && dilation_width == 1 && pad_height == 0 &&
+      pad_width == 0 && output_height % kernel_height == 0 &&
+      output_width % kernel_width == 0 && output.is_contiguous() &&
+      !output.is_alias_of(input) &&
+      output.scalar_type() == input.scalar_type() &&
+      (input.scalar_type() == kFloat || input.scalar_type() == kHalf ||
+       input.scalar_type() == kBFloat16)) {
+    const int64_t rows = output_height / kernel_height;
+    const int64_t cols = output_width / kernel_width;
+    auto tiles = input.view(
+        {batch_size, n_output_plane, kernel_height, kernel_width, rows, cols});
+    output
+        .view(
+            {batch_size,
+             n_output_plane,
+             rows,
+             kernel_height,
+             cols,
+             kernel_width})
+        .copy_(tiles.permute({0, 1, 4, 2, 5, 3}));
+    if (!batched_input) {
+      output.resize_({n_output_plane, output_height, output_width});
+    }
+    return;
+  }
+
   AT_DISPATCH_FLOATING_AND_COMPLEX_TYPES_AND3(
       at::ScalarType::BFloat16,
       at::ScalarType::Half,
