@@ -137,7 +137,9 @@ struct TanhBackwardFunctor {
     using opmath_t = at::opmath_type<scalar_t>;
     const auto a0 = static_cast<opmath_t>(a);
     const auto b0 = static_cast<opmath_t>(b);
-    return static_cast<scalar_t>(a0 * (opmath_t{1} - b0 * b0));
+    // Use explicit fma so vectorized and non-vectorized kernels match
+    // (mirrors pytorch#210175).
+    return static_cast<scalar_t>(a0 * std::fma(-b0, b0, opmath_t{1}));
   }
 };
 
