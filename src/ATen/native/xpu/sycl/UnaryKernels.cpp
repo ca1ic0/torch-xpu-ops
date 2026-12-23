@@ -312,7 +312,16 @@ struct FrexpFunctor {
     opmath_t x = static_cast<opmath_t>(a);
     // IGC's frexp returns +0.0 for -0.0, see
     // https://github.com/intel/intel-graphics-compiler/issues/507
-    opmath_t mantissa = sycl::copysign(sycl::frexp(x, &exponent), x);
+    opmath_t mantissa = sycl::frexp(x, &exponent);
+    if (sycl::isinf(x) || sycl::isnan(x)) {
+      // CPU, CUDA and the C99 reference return exponent 0 for infinities
+      // and NaN, but some IGC versions report 1, see
+      // https://github.com/intel/torch-xpu-ops/issues/6841.
+      exponent = 0;
+    }
+    // The frexp mantissa always carries the sign of the input, including
+    // for -0.0, so this copysign changes no other input.
+    mantissa = sycl::copysign(mantissa, x);
     return {static_cast<scalar_t>(mantissa), exponent};
   }
 };
