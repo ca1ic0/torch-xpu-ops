@@ -11,7 +11,12 @@ from pathlib import Path
 
 import torch
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
-from torch.testing._internal.common_utils import parametrize, run_tests, TestCase
+from torch.testing._internal.common_utils import (
+    IS_WINDOWS,
+    parametrize,
+    run_tests,
+    TestCase,
+)
 from torch.utils.cpp_extension import load_inline
 
 # Call the XPU kernels directly until PyTorch registers their XPU dispatch.
@@ -44,12 +49,16 @@ class TestPhiloxDistribution(TestCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
+        # MSVC's link.exe does not understand the GCC-style "-ltorch_xpu"
+        # (it warns LNK4044 and ignores it, leaving the TORCH_XPU_API symbols
+        # unresolved, see intel/torch-xpu-ops#6839).
+        ldflags = ["torch_xpu.lib"] if IS_WINDOWS else ["-ltorch_xpu"]
         cls.philox = load_inline(
             name="_philox_distribution_xpu_test",
             cpp_sources=_PHILOX_BINDINGS,
             functions=[op for op, _ in _DISTRIBUTIONS],
             extra_include_paths=[str(Path(__file__).resolve().parents[2] / "src")],
-            extra_ldflags=["-ltorch_xpu"],
+            extra_ldflags=ldflags,
         )
 
     @parametrize("op,dtype", _DISTRIBUTIONS)
