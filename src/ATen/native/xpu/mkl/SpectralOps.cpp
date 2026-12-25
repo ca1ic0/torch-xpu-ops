@@ -26,6 +26,11 @@
 #include <comm/SYCLContext.h>
 #include <comm/TensorInfo.h>
 #include <oneapi/mkl/dft.hpp>
+#include <functional>
+#include <list>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
 
 using namespace oneapi::mkl::dft;
 
@@ -34,6 +39,71 @@ namespace at::native::xpu {
 namespace impl {
 
 constexpr int64_t mkl_max_ndim = 3;
+
+// [Note XPU MKL DFT plan cache]
+// oneMKL DFT descriptor::commit() and set_workspace() are not SYCL graph
+// capture safe: they issue UR operations and host blocking waits that the
+// Level Zero graph recording path cannot represent, so capture fails with
+// UR_RESULT_ERROR_GRAPH_CAPTURE_UNSUPPORTED (intel/torch-xpu-ops#6893).
+// Committing a fresh descriptor on every call therefore made any captured
+// graph that contains an FFT op fail. Instead, cache committed descriptors
+// keyed by the full configuration. With a warm cache, capturing only
+// submits compute_forward/compute_backward, which are capture safe.
+// The key includes the SYCL queue identity because a committed descriptor
+// executes on the queue it was committed with and there is no per-execution
+// queue override (cuFFT re-targets plans with cufftSetStream instead).
+// The workspace allocation lives inside the cache entry: set_workspace() is
+// capture unsafe, so the cached descriptor must keep pointing at a stable
+// allocation instead of a fresh one per call.
+// Entry creation (commit + workspace setup) must happen outside graph
+// capture. Compilers warm up a function before capturing it, so the cache
+// is warm by the time capture starts; capturing a never-seen configuration
+// cold still fails the same way as before this change.
+// LRU eviction mirrors ATen CUDA's cuFFT plan cache
+// (CUFFT_DEFAULT_CACHE_SIZE == 4096). Entries are shared_ptr held, so a
+// plan still in use survives eviction.
+template <precision prec, domain signal_type>
+class MklDftPlanCache {
+ public:
+  struct MklDftPlan {
+    std::unique_ptr<descriptor<prec, signal_type>> desc;
+    at::Tensor workspace; // keeps the cached workspace allocation alive
+  };
+
+  std::shared_ptr<const MklDftPlan> lookup(
+      const std::string& key,
+      const std::function<std::unique_ptr<MklDftPlan>()>& create) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    auto map_it = cache_map_.find(key);
+    if (map_it != cache_map_.end()) {
+      usage_list_.splice(usage_list_.begin(), usage_list_, map_it->second);
+      return map_it->second->second;
+    }
+
+    if (usage_list_.size() >= max_size_) {
+      auto last = usage_list_.end();
+      last--;
+      cache_map_.erase(last->first);
+      usage_list_.pop_back();
+    }
+
+    usage_list_.emplace_front(key, create());
+    auto kv_it = usage_list_.begin();
+    cache_map_.emplace(kv_it->first, kv_it);
+    return kv_it->second;
+  }
+
+ private:
+  using kv_t =
+      std::pair<std::string, std::shared_ptr<const MklDftPlan>>;
+  std::list<kv_t> usage_list_;
+  std::unordered_map<std::string, typename std::list<kv_t>::iterator>
+      cache_map_;
+  // Same default as ATen CUDA's CUFFT_DEFAULT_CACHE_SIZE.
+  static constexpr size_t max_size_ = 4096;
+  std::mutex mutex_;
+};
 
 template <precision prec, domain signal_type, typename scalar_t>
 void _mkl_dft(
@@ -62,49 +132,85 @@ void _mkl_dft(
   input_strides[0] = 0;
   output_strides[0] = 0;
 
-  auto desc = descriptor<prec, signal_type>(mkl_signal_sizes);
-  desc.set_value(config_param::PLACEMENT, config_value::NOT_INPLACE);
-  desc.set_value(config_param::NUMBER_OF_TRANSFORMS, batch);
+  // See [Note XPU MKL DFT plan cache]. The queue address identifies the
+  // queue instance (XPUStream queues are long-lived), so plans are not
+  // reused across streams.
+  std::string plan_key;
+  plan_key.reserve(256);
+  auto append_vec = [&plan_key](const std::vector<int64_t>& v) {
+    for (const auto& s : v) {
+      plan_key += '\x1f';
+      plan_key += std::to_string(s);
+    }
+  };
+  plan_key += std::to_string(batch);
+  append_vec(mkl_signal_sizes);
+  plan_key += '\x1f';
+  plan_key += std::to_string(idist);
+  plan_key += '\x1f';
+  plan_key += std::to_string(odist);
+  plan_key += (inverse ? "\x1f" "i" : "\x1f" "f");
+  append_vec(input_strides);
+  append_vec(output_strides);
+  plan_key += '\x1f';
+  plan_key += std::to_string(reinterpret_cast<uintptr_t>(&queue));
 
-  if (!inverse) {
-    desc.set_value(config_param::FWD_DISTANCE, idist);
-    desc.set_value(config_param::BWD_DISTANCE, odist);
+  // Function-local static: one cache per <prec, signal_type> instantiation,
+  // thread-safe initialization guaranteed.
+  static MklDftPlanCache<prec, signal_type> plan_cache;
 
-    desc.set_value(config_param::FWD_STRIDES, input_strides);
-    desc.set_value(config_param::BWD_STRIDES, output_strides);
-  } else {
-    desc.set_value(config_param::FWD_DISTANCE, odist);
-    desc.set_value(config_param::BWD_DISTANCE, idist);
+  std::shared_ptr<const typename MklDftPlanCache<prec, signal_type>::
+                      MklDftPlan>
+      plan = plan_cache.lookup(plan_key, [&]() {
+        auto dft_desc =
+            std::make_unique<descriptor<prec, signal_type>>(mkl_signal_sizes);
+        dft_desc->set_value(config_param::PLACEMENT, config_value::NOT_INPLACE);
+        dft_desc->set_value(config_param::NUMBER_OF_TRANSFORMS, batch);
 
-    desc.set_value(config_param::FWD_STRIDES, output_strides);
-    desc.set_value(config_param::BWD_STRIDES, input_strides);
-  }
+        if (!inverse) {
+          dft_desc->set_value(config_param::FWD_DISTANCE, idist);
+          dft_desc->set_value(config_param::BWD_DISTANCE, odist);
 
-  desc.set_value(
-      oneapi::mkl::dft::config_param::WORKSPACE,
-      oneapi::mkl::dft::config_value::WORKSPACE_EXTERNAL);
-  desc.commit(queue);
+          dft_desc->set_value(config_param::FWD_STRIDES, input_strides);
+          dft_desc->set_value(config_param::BWD_STRIDES, output_strides);
+        } else {
+          dft_desc->set_value(config_param::FWD_DISTANCE, odist);
+          dft_desc->set_value(config_param::BWD_DISTANCE, idist);
 
-  // Obtain the size of workspace required after commit.
-  int64_t workspaceSizeBytes = 0;
-  desc.get_value(
-      oneapi::mkl::dft::config_param::WORKSPACE_BYTES, &workspaceSizeBytes);
+          dft_desc->set_value(config_param::FWD_STRIDES, output_strides);
+          dft_desc->set_value(config_param::BWD_STRIDES, input_strides);
+        }
 
-  // Allocate USM workspace and provide it to the descriptor.
-  Tensor workspaceBuf = at::empty(
-      {(long)(workspaceSizeBytes / sizeof(double))},
-      input.options().dtype(at::kDouble),
-      std::nullopt);
-  desc.set_workspace((double*)workspaceBuf.mutable_data_ptr());
+        dft_desc->set_value(
+            oneapi::mkl::dft::config_param::WORKSPACE,
+            oneapi::mkl::dft::config_value::WORKSPACE_EXTERNAL);
+        dft_desc->commit(queue);
+
+        // Obtain the size of workspace required after commit.
+        int64_t workspaceSizeBytes = 0;
+        dft_desc->get_value(
+            oneapi::mkl::dft::config_param::WORKSPACE_BYTES,
+            &workspaceSizeBytes);
+
+        // Allocate USM workspace and provide it to the descriptor.
+        Tensor workspaceBuf = at::empty(
+            {(long)(workspaceSizeBytes / sizeof(double))},
+            input.options().dtype(at::kDouble),
+            std::nullopt);
+        dft_desc->set_workspace((double*)workspaceBuf.mutable_data_ptr());
+
+        return std::make_unique<typename MklDftPlanCache<prec, signal_type>::
+                                    MklDftPlan>(
+            std::move(dft_desc), std::move(workspaceBuf));
+      });
 
   auto in_data = (scalar_t*)input.const_data_ptr();
   auto out_data = (scalar_t*)output.mutable_data_ptr();
 
-  sycl::event event;
   if (!inverse) {
-    event = compute_forward(desc, in_data, out_data);
+    compute_forward(*plan->desc, in_data, out_data);
   } else {
-    event = compute_backward(desc, in_data, out_data);
+    compute_backward(*plan->desc, in_data, out_data);
   }
   queue.throw_asynchronous();
 }
