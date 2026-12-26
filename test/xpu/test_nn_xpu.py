@@ -68,7 +68,10 @@ for _name in (
     "test_upsamplingBiMode2d_deterministic",
     "test_grid_sample_expanded_axis_beyond_int_range",
     "test_rrelu_with_noise_cuda_noncontiguous_noise",
-    "test_CTCLoss_max_threads_launch_bounds",
+    # test_CTCLoss_max_threads_launch_bounds moved from TestNNDeviceType to
+    # TestNNCUDA (device-generic, no @onlyCUDA anymore) by the upstream
+    # test_nn.py test-case refactoring, so it no longer needs a retarget.
+    # https://github.com/intel/torch-xpu-ops/issues/6899
 ):
     setattr(
         TestNNDeviceType,
@@ -96,6 +99,11 @@ for _name in (
     "test_cudnn_rnn",
     "test_CTCLoss_cudnn",
     "test_cross_entropy_loss_2d_out_of_bounds_class_index",
+    # Upstream moved this from TestNNDeviceType (where it was @onlyCUDA and
+    # retargeted above) into TestNNCUDA, dropping @onlyCUDA; keep running it
+    # on XPU by moving the now device-generic test.
+    # https://github.com/intel/torch-xpu-ops/issues/6899
+    "test_CTCLoss_max_threads_launch_bounds",
 ):
     setattr(TestNNDeviceType, _name, getattr(TestNNCUDA, _name))
 
@@ -1158,7 +1166,11 @@ for _name in (
     "test_batchnorm_cudnn_half",
     "test_batchnorm_cudnn_nhwc",
 ):
-    delattr(TestNN, _name)
+    # Upstream's test-case refactoring moved these from TestNN to TestNNCUDA;
+    # skip whatever is no longer there instead of failing at import.
+    # https://github.com/intel/torch-xpu-ops/issues/6899
+    if hasattr(TestNN, _name):
+        delattr(TestNN, _name)
 
 
 # ======================================================================
