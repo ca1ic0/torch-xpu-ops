@@ -669,9 +669,19 @@ def distributed_jobs(args, env, files):
         f"Distributed GPUs: {','.join(gpus)} (from {','.join(args.gpus)})",
         file=sys.stderr,
     )
-    # Each test spawns WORLD_SIZE ranks over all GPUs
+    # Each test spawns WORLD_SIZE ranks over all GPUs.
+    # test_distributed_spawn.py refuses to import unless TEMP_DIR points at a
+    # directory containing a 'barrier' rendezvous file.
+    # https://github.com/intel/torch-xpu-ops/issues/6912
+    spawn_temp_dir = Path(tempfile.mkdtemp(prefix="torch-distributed-ut-"))
+    (spawn_temp_dir / "barrier").touch()
     env, extra = single_worker(
-        {**env, **DISTRIBUTED_ENV, "WORLD_SIZE": str(len(gpus))},
+        {
+            **env,
+            **DISTRIBUTED_ENV,
+            "WORLD_SIZE": str(len(gpus)),
+            "TEMP_DIR": str(spawn_temp_dir),
+        },
         gpus,
         DISTRIBUTED_TIMEOUT,
     )
