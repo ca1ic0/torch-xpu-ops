@@ -10,6 +10,7 @@
 
 #include <ATen/Dispatch.h>
 #include <ATen/NumericUtils.h>
+#include <ATen/OpMathType.h>
 #include <ATen/native/Activation.h>
 #include <ATen/native/TensorIterator.h>
 #include <ATen/native/xpu/sycl/Loops.h>
@@ -20,17 +21,23 @@ namespace at {
 namespace native {
 namespace xpu {
 
+// The threshold is kept at opmath precision and compared against the input
+// upcast to opmath, so a threshold not exactly representable in the input
+// dtype is not rounded before the comparison (matches CPU and CUDA, see
+// pytorch/pytorch#210166).
 template <typename scalar_t>
 struct ThresholdFunctor {
+  using opmath_t = at::opmath_type<scalar_t>;
+
   scalar_t operator()(scalar_t x, scalar_t other) const {
-    return x <= threshold_ ? value_ : other;
+    return static_cast<opmath_t>(x) <= threshold_ ? value_ : other;
   }
 
-  ThresholdFunctor(scalar_t threshold, scalar_t value)
+  ThresholdFunctor(opmath_t threshold, scalar_t value)
       : threshold_(threshold), value_(value) {}
 
  private:
-  scalar_t threshold_;
+  opmath_t threshold_;
   scalar_t value_;
 };
 
@@ -40,7 +47,8 @@ void threshold_kernel(
     const Scalar& value) {
   AT_DISPATCH_ALL_TYPES_AND2(
       kHalf, kBFloat16, iter.dtype(), "threshold_xpu", [&]() {
-        scalar_t threshold_ = threshold.to<scalar_t>();
+        using opmath_t = at::opmath_type<scalar_t>;
+        opmath_t threshold_ = threshold.to<opmath_t>();
         scalar_t value_ = value.to<scalar_t>();
         gpu_kernel_with_scalars(
             iter, ThresholdFunctor<scalar_t>(threshold_, value_));
