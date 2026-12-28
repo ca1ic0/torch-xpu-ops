@@ -28,6 +28,7 @@ with XPUPatchForImport(False):
     from test_workflow_module import (
         TestDistributed,
         TestFakeQuantize,
+        TestFakeQuantizeAccelerator,
         TestFusedObsFakeQuantModule,
         TestHistogramObserver,
         TestObserver,
@@ -52,8 +53,8 @@ def rewrap_hypothesis_test(test, extra_given_kwargs=None, additional_wrapper=Non
     return given(**given_kwargs)(innert_test)
 
 
-TestFakeQuantize.test_fq_module_per_channel = rewrap_hypothesis_test(
-    TestFakeQuantize.test_fq_module_per_channel,
+TestFakeQuantizeAccelerator.test_fq_module_per_channel = rewrap_hypothesis_test(
+    TestFakeQuantizeAccelerator.test_fq_module_per_channel,
     extra_given_kwargs={
         "X": hu.per_channel_tensor(
             shapes=hu.array_shapes(
@@ -83,6 +84,9 @@ instantiate_device_type_tests(
 )
 instantiate_device_type_tests(
     TestFakeQuantize, globals(), only_for="xpu", allow_xpu=True
+)
+instantiate_device_type_tests(
+    TestFakeQuantizeAccelerator, globals(), only_for="xpu", allow_xpu=True
 )
 instantiate_device_type_tests(
     TestFusedObsFakeQuantModule, globals(), only_for="xpu", allow_xpu=True
