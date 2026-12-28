@@ -843,6 +843,42 @@ void bernoulli_kernel(TensorIteratorBase& iter, double p, RNG gen) {
 
 // ====================== Exponential ======================
 
+// -log(1 - u) for u = (x + 0.5) * 2^-32, the value corresponding to the raw
+// draw x. transformation::exponential's -log(u) takes small q from u near 1,
+// where fp32 steps by 2^-24, so q never drops below 6e-8 and multinomial
+// mis-samples categories with p below ~1e-7. Here small q comes from u near 0
+// through the series of -log1p(-u) (within ~2 ulp for u < 2^-8) and larger q
+// from 1 - u built from ~x, so both tails keep the 2^-32 resolution of x.
+// Mirrors upstream CUDA (pytorch#202464).
+inline float standard_exponential(uint32_t x) {
+  // u < 2^-8 exactly when x < 2^24 - 1 (fmaf rounds x = 2^24 - 1 up to 2^-8).
+  // v is u on that side and 1 - u on the other, so only one integer is
+  // converted.
+  const bool small = x < 0xFFFFFFu;
+  const float v = sycl::fma(static_cast<float>(small ? x : ~x), 0x1p-32f, 0x1p-33f);
+  // v >= 2^-33 is never denormal, so sycl::log needs no special handling.
+  return small ? v * sycl::fma(v, sycl::fma(v, 1.f / 3.f, 0.5f), 1.f)
+               : -sycl::log(v);
+}
+
+template <typename scalar_t, typename accscalar_t>
+struct StandardExponentialFunctor {
+  scalar_t operator()(uint32_t x) const {
+    float q = standard_exponential(x);
+    if constexpr (std::is_same_v<scalar_t, at::Half>) {
+      // Keep the old 2^-24 floor (the smallest Half) so lambda <= 1 cannot
+      // round the result to 0.
+      q = sycl::fmax(
+          q, static_cast<float>(std::numeric_limits<at::Half>::denorm_min()));
+    }
+    return static_cast<scalar_t>(1.f / lambd_ * q);
+  }
+  StandardExponentialFunctor(accscalar_t lambd) : lambd_(lambd) {}
+
+ private:
+  accscalar_t lambd_;
+};
+
 template <typename scalar_t, typename accscalar_t>
 struct ExponentialFunctor {
   auto operator()(accscalar_t val) const {
@@ -880,9 +916,19 @@ void exponential_kernel(TensorIteratorBase& iter, double lambda, RNG gen) {
       [&] {
         using accscalar_t = at::acc_type_device<scalar_t, kXPU>;
         auto lambd = static_cast<accscalar_t>(lambda);
-        ExponentialFunctor<scalar_t, accscalar_t> exponential_func(lambd);
-        uniform_and_transform<scalar_t, accscalar_t, rand4_engine_calls>(
-            iter, gen, exponential_func);
+        if constexpr (std::is_same_v<accscalar_t, double>) {
+          // The uniform double source resolves to 2^-53 near 1 and
+          // sycl::log(double) is accurate, so -log(u) keeps both tails at full
+          // resolution here.
+          ExponentialFunctor<scalar_t, accscalar_t> exponential_func(lambd);
+          uniform_and_transform<scalar_t, accscalar_t, rand4_engine_calls>(
+              iter, gen, exponential_func);
+        } else {
+          StandardExponentialFunctor<scalar_t, accscalar_t> exponential_func(
+              lambd);
+          distribution_nullary_kernel<scalar_t, uint32_t, rand4_engine_calls>(
+              iter, gen, Rand4DistFunctor(), exponential_func);
+        }
       });
 }
 
