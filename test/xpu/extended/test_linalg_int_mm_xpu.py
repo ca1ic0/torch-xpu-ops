@@ -121,6 +121,57 @@ class TestLinalgIntMM(TestCase):
             mean_err = ((res - ref).abs() / ref).mean()
             self.assertLess(mean_err.item(), 0.05)
 
+    @parametrize("k,group_size", [
+        (128, 64),
+        (256, 128),
+        (640, 64),
+        (1280, 128),
+        (512, 64),
+        (3072, 64),
+        (192, 64),
+        (320, 128),
+        (448, 64),
+        (1024, 16),
+        (1536, 16),
+        (64, 16),
+        (96, 32),
+    ])
+    def test__int4_mm_m1_scale_selection(self, device, k, group_size):
+        # Regression test for the M == 1 fused dequant+gemv kernel
+        # (linear_int4_kernel): a per-lane tile or a tail chunk of 32
+        # elements can span multiple quantization groups (blocksize < or >
+        # 32), and the kernel previously applied a single group's scale /
+        # zero point to the whole tile or kept using the first tail group.
+        #
+        # Every weight nibble is 9, so each decoded weight is
+        # (9 - 8) * scale + 0. A one-hot activation selects exactly one
+        # weight, so the result must equal the scale of the group containing
+        # the selected element exactly; all expected values are exactly
+        # representable in bf16.
+        n = 32
+        b_tmp = torch.full((n, k // 2), 0x99, dtype=torch.uint8, device=device)
+        b_int4pack = torch._convert_weight_to_int4pack(b_tmp, 8)
+        scales = torch.arange(1, k // group_size + 1, dtype=torch.float32)
+        zeros = torch.zeros_like(scales)
+        b_scales_and_zeros = torch.stack(
+            (scales.unsqueeze(1).expand(-1, n), zeros.unsqueeze(1).expand(-1, n)),
+            dim=-1,
+        ).to(dtype=torch.bfloat16, device=device)
+
+        for group_idx in range(k // group_size):
+            for offset in (0, group_size // 2, group_size - 1):
+                a = torch.zeros(1, k, dtype=torch.bfloat16, device=device)
+                a[0, group_idx * group_size + offset] = 1.0
+                res = torch._weight_int4pack_mm(
+                    a, b_int4pack, group_size, b_scales_and_zeros
+                )
+                self.assertEqual(
+                    res[0, 0].item(),
+                    float(group_idx + 1),
+                    msg=(f"k={k} group_size={group_size} "
+                         f"element={group_idx * group_size + offset}"),
+                )
+
     @requires_triton()
     @parametrize("m", [32, 64])
     @parametrize("k", [32, 64])
