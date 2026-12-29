@@ -56,13 +56,18 @@ void histogramdd_kernel(
     int64_t wg_size,
     int64_t batch_num,
     int64_t batch_wg_size,
-    int64_t scan_size) {
+    int64_t scan_size,
+    bool use_slm_hist) {
   sycl::nd_item<1> item_id =
       sycl::ext::oneapi::this_work_item::get_nd_item<1>();
 
   // Get SLM pointer from work group scratch memory (dynamic size)
+  // Layout: batch_num int64_t bin votes, optionally followed by a per-work
+  // group histogram in double for the two-level accumulation.
   int64_t* slm =
       static_cast<int64_t*>(syclexp::get_work_group_scratch_memory());
+  double* slm_hist =
+      use_slm_hist ? reinterpret_cast<double*>(slm + batch_num) : nullptr;
 
   auto input_data = input;
   int64_t wi_id = item_id.get_local_linear_id();
@@ -86,6 +91,11 @@ void histogramdd_kernel(
   // initialize slm
   if (active && batch_local_id == 0) {
     slm[batch_idx] = 0;
+  }
+  if (use_slm_hist) {
+    for (int64_t b = wi_id; b < total_bin_size; b += wg_size) {
+      slm_hist[b] = 0;
+    }
   }
   sycl::group_barrier(item_id.get_group());
 
@@ -138,14 +148,44 @@ void histogramdd_kernel(
   }
   sycl::group_barrier(item_id.get_group());
 
-  if (active && batch_local_id == 0) {
-    auto hist_idx = slm[batch_idx];
-    scalar_t value = (scalar_t)1;
-    if (use_weight) {
-      auto weight_data = weight;
-      value = weight_data[ele_idx];
+  if (use_slm_hist) {
+    // Two-level accumulation, mirroring the CUDA SHARED-memory design: sum
+    // this work group's weights into the SLM histogram in double, then
+    // issue a single global atomic add per bin. Accumulating one atomic add
+    // per element directly into the global histogram (scalar_t) leaves the
+    // result dependent on the work item execution order, so the same data
+    // can produce bin values that differ by more than the test tolerances
+    // between runs / element-to-work-item mappings (contiguous vs
+    // noncontiguous input).
+    if (active && batch_local_id == 0) {
+      scalar_t value = (scalar_t)1;
+      if (use_weight) {
+        auto weight_data = weight;
+        value = weight_data[ele_idx];
+      }
+      atomicAdd(
+          sycl_local_ptr<double>(slm_hist + slm[batch_idx]),
+          static_cast<double>(value));
     }
-    atomicAdd((sycl_global_ptr<scalar_t>)(hist + hist_idx), value);
+    sycl::group_barrier(item_id.get_group());
+    for (int64_t b = wi_id; b < total_bin_size; b += wg_size) {
+      double partial = slm_hist[b];
+      if (partial != 0.) {
+        atomicAdd(
+            (sycl_global_ptr<scalar_t>)(hist + b),
+            static_cast<scalar_t>(partial));
+      }
+    }
+  } else {
+    if (active && batch_local_id == 0) {
+      auto hist_idx = slm[batch_idx];
+      scalar_t value = (scalar_t)1;
+      if (use_weight) {
+        auto weight_data = weight;
+        value = weight_data[ele_idx];
+      }
+      atomicAdd((sycl_global_ptr<scalar_t>)(hist + hist_idx), value);
+    }
   }
 }
 
@@ -175,8 +215,21 @@ void histogramdd_template(
     work_group_size = batch_num * batch_wg_size;
     num_wg = (input_size + batch_num - 1) / batch_num;
   }
-  // SLM size for batch_num int64_t elements
-  int slm_sz = batch_num * sizeof(int64_t);
+  // Two-level accumulation (per work group SLM histogram in double, then a
+  // single global atomic add per bin) keeps weighted results reproducible
+  // across element-to-work-item mappings and runs. Two fallbacks to the
+  // per-element global atomic add (the CUDA GLOBAL-memory fallback): when
+  // the SLM histogram does not fit, and when the flush cost (one global
+  // atomic per bin per work group) would exceed the per-element atomics it
+  // replaces - the launch config gives each work group only batch_num
+  // elements, so large inputs with many bins would otherwise issue far
+  // more flush atomics than the old path.
+  constexpr int64_t max_slm_hist_bins = 4096; // 32 KiB in double
+  const bool use_slm_hist = total_bin_size <= max_slm_hist_bins &&
+      num_wg * total_bin_size <= input_size;
+  // SLM size for batch_num int64_t elements (+ optional per-bin doubles)
+  int slm_sz = batch_num * sizeof(int64_t) +
+      (use_slm_hist ? total_bin_size * sizeof(double) : 0);
   sycl_kernel_submit<histogramdd_kernel<scalar_t>>(
       num_wg * work_group_size,
       work_group_size,
@@ -195,7 +248,8 @@ void histogramdd_template(
       work_group_size,
       batch_num,
       batch_wg_size,
-      scan_size);
+      scan_size,
+      use_slm_hist);
 }
 
 template <typename scalar_t>
