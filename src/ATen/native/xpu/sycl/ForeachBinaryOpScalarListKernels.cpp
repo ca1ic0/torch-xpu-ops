@@ -192,11 +192,11 @@ FOREACH_BINARY_SCALARLIST_KERNEL(clamp_min) {
 }
 
 FOREACH_BINARY_SCALARLIST_INPLACE_KERNEL(pow) {
-  return all_types_complex_half_bfloat16_<power_functor>(tensors, scalars);
+  return all_types_complex_half_bfloat16_<power_scalarlist_functor>(tensors, scalars);
 }
 
 FOREACH_BINARY_SCALARLIST_KERNEL(pow) {
-  return all_types_complex_half_bfloat16<power_functor>(tensors, scalars);
+  return all_types_complex_half_bfloat16<power_scalarlist_functor>(tensors, scalars);
 }
 
 } // namespace at::native::xpu

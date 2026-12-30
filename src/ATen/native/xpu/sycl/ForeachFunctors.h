@@ -15,6 +15,7 @@
 #include <ATen/native/xpu/sycl/DeviceAddCmulCdiv.h>
 #include <ATen/native/xpu/sycl/MultiTensorApply.h>
 #include <ATen/native/xpu/sycl/Pow.h>
+#include <ATen/native/xpu/sycl/UnaryFractionKernels.h>
 
 namespace at::native::xpu {
 
@@ -1016,6 +1017,52 @@ struct TernaryOpScalarListFunctor {
 template <typename T>
 struct power_functor {
   T operator()(const T& a, const T& b) const {
+    return at::native::xpu::pow_(a, b);
+  }
+};
+
+// Scalar-exponent fastpath of _foreach_pow. The per-tensor reference
+// Tensor.pow_(scalar) special-cases exponents 2/3/-2 (direct multiplication,
+// pow_tensor_scalar_kernel_impl) and routes 0.5/-0.5/-1 through the
+// sqrt/rsqrt/reciprocal kernels; only the remaining exponents take the
+// log/exp-based generic pow. Mirror those special cases here so the
+// scalarlist fastpath stays consistent with the per-tensor op, otherwise
+// the polar-form pow drifts beyond parity tolerance for complex tensors
+// with large magnitude (https://github.com/intel/torch-xpu-ops/issues/6997).
+// The tensor-list fastpath keeps the plain pow_: pow(Tensor, Tensor) has no
+// such special-casing per-tensor.
+template <typename T>
+struct power_scalarlist_functor {
+  T operator()(const T& a, const T& b) const {
+    if constexpr (c10::is_complex<T>::value) {
+      if (b == T(2)) {
+        return a * a;
+      } else if (b == T(0.5)) {
+        return std::sqrt(a);
+      } else if (b == T(-0.5)) {
+        // Mirror RsqrtFunctor<c10::complex<T>>.
+        using value_t = typename T::value_type;
+        return c10::complex<value_t>(1.0, 0) / std::sqrt(a);
+      } else if (b == T(-1)) {
+        return reciprocal_wrapper(a);
+      }
+    } else {
+      if (b == T(2)) {
+        return a * a;
+      } else if (b == T(3)) {
+        return a * a * a;
+      } else if (b == T(-2)) {
+        return 1.0 / (a * a);
+      } else if constexpr (std::is_floating_point_v<T>) {
+        if (b == T(0.5)) {
+          return sycl::sqrt(a);
+        } else if (b == T(-0.5)) {
+          return sycl::rsqrt(a);
+        } else if (b == T(-1)) {
+          return reciprocal_wrapper(a);
+        }
+      }
+    }
     return at::native::xpu::pow_(a, b);
   }
 };
