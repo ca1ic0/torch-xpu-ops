@@ -16,6 +16,8 @@
 #include <ATen/native/LinearAlgebraUtils.h>
 #if defined(USE_ONEMKL_XPU)
 #include <ATen/native/xpu/mkl/BatchLinearAlgebra.h>
+
+#include <ATen/ops/_cholesky_solve_helper.h>
 #endif // USE_ONEMKL_XPU
 
 namespace at::native {
@@ -201,5 +203,28 @@ void cholesky_kernel_xpu(const Tensor& input, const Tensor& info, bool upper) {
 }
 
 REGISTER_XPU_DISPATCH(cholesky_stub, &cholesky_kernel_xpu);
+
+// aten::_cholesky_solve_helper has no native XPU implementation yet (oneMKL
+// potrs is not wired up), so run it on CPU like cholesky_kernel_xpu above.
+// This registered dispatch replaces the generic XPU->CPU fallback for the op:
+// the generic path emits a once-per-process "Aten Op fallback from XPU to
+// CPU" UserWarning on the first call in a process, which makes warning-count
+// assertions around cholesky_solve order-dependent and fails
+// test_cholesky_solve_out_errors_and_warnings_xpu_* whenever this test runs
+// before any other complex/fp32 cholesky_solve call in the same pytest
+// worker (intel/torch-xpu-ops#7033, #7014). The composite cholesky_solve is
+// CPU-backed either way; PYTORCH_DEBUG_XPU_FALLBACK still reports generic
+// fallbacks for the ops that remain in the fallback list.
+Tensor _cholesky_solve_helper_xpu(const Tensor& self, const Tensor& A, bool upper) {
+  // TODO: Use oneMKL potrs once XPU cholesky-solve support is added there.
+  auto self_cpu = self.to(self.options().device(kCPU));
+  auto A_cpu = A.to(A.options().device(kCPU));
+  return at::_cholesky_solve_helper(self_cpu, A_cpu, upper)
+      .to(self.device());
+}
+
+TORCH_LIBRARY_IMPL(aten, XPU, m) {
+  m.impl("_cholesky_solve_helper", TORCH_FN(_cholesky_solve_helper_xpu));
+}
 
 } // namespace at::native
